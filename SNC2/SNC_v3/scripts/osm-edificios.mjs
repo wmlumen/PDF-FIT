@@ -44,8 +44,12 @@ if (FGB) {
   const fc = { features: [] };
   for await (const linea of createInterface({ input: createReadStream(tmp, 'utf8'), crlfDelay: Infinity })) { const t = linea.replace(/^\x1e/, '').trim(); if (t) fc.features.push(JSON.parse(t)); }
   rmSync(tmp, { force: true });
+  // ogr2ogr reproyecta la salida GeoJSON a WGS84 (RFC 7946) aunque el .fgb esté en UTM: hay que
+  // reproyectar de vuelta a UTM 21S antes de medir (si no, el área sale en grados y se descarta todo).
+  const aUtmProf = c => (typeof c[0] === 'number' ? aUtm(c) : c.map(aUtmProf));
   for (const f of fc.features) {
-    const g = f.geometry; if (!g) continue;
+    let g = f.geometry; if (!g) continue;
+    g = { type: g.type, coordinates: aUtmProf(g.coordinates) };
     const p = f.properties || {};
     const nv = parseInt((String(p.other_tags || '').match(/"building:levels"=>"(\d+)/) || [])[1], 10);
     const m2 = areaGeom(g);
