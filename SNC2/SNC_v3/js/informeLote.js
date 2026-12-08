@@ -41,13 +41,21 @@ const ACTIVIDADES = {
 };
 
 /**
- * Verificaciones según la actividad. d: { urbano (bool|null), area, ladoMax, edifDnit, construido, faltante, tieneCuenta, esRural }.
+ * Verificaciones según la actividad. d: { urbano (bool|null), area, ladoMax, edifDnit, construido, faltante, tieneCuenta,
+ * esRural, superficieDeclarada }.
  * Resultado: 'Conforme' | 'Observado' | 'Verificar'.
  */
+export const TOLERANCIA_SUPERFICIE_M2 = 5, TOLERANCIA_SUPERFICIE_PCT = 0.02;   // mayor de ambas: margen de redondeo del trazado
 export function verificaciones(actividad, d) {
   const v = [];
   const si = (cond, ok, mal, detalle) => v.push({ item: ok, resultado: cond === null ? 'Verificar' : cond ? 'Conforme' : 'Observado', detalle: cond === false ? mal : detalle });
   si(d.tieneCuenta, 'Inmueble con cuenta en la liquidación 2026', 'El lote no figura en la liquidación DNIT: actualizar el catastro municipal antes de habilitar.', 'Cuenta vigente en la planilla DNIT 2026.');
+  if (d.superficieDeclarada != null) {
+    const dif = Math.abs(d.area - d.superficieDeclarada), tol = Math.max(TOLERANCIA_SUPERFICIE_M2, d.superficieDeclarada * TOLERANCIA_SUPERFICIE_PCT);
+    si(dif <= tol, 'Superficie del polígono acorde a la declarada en el SNC',
+      `El polígono catastral mide ${Math.round(d.area)} m² pero el SNC declara ${Math.round(d.superficieDeclarada)} m²: revisar el trazado del lote o actualizar el catastro.`,
+      `${Math.round(d.area)} m² medidos del polígono · ${Math.round(d.superficieDeclarada)} m² declarados en el SNC.`);
+  }
   if (actividad === 'agropecuaria') {
     si(d.urbano === null ? null : !d.urbano, 'Ubicación fuera del área urbana', 'El lote está dentro del área urbana aprobada: la actividad agropecuaria requiere autorización según la ordenanza.', 'Fuera del área urbana registrada en el SNC.');
   } else {
@@ -137,10 +145,14 @@ async function generar(f, actividad) {
     celda('Clave SNC', esc(p.clave_comparacion ?? '—'), true),
     celda('Situación urbana', urbano === null ? '<span class="status-badge status-pending">Sin dato</span>' : urbano ? '<span class="status-badge status-ok">Dentro del área urbana</span>' : '<span class="status-badge status-alert">Fuera del área urbana</span>')
   ].join('');
+  const difSuperficie = p.superficie_m2 != null ? Math.abs(m.area - Number(p.superficie_m2)) : null;
+  const tolSuperficie = p.superficie_m2 != null ? Math.max(TOLERANCIA_SUPERFICIE_M2, Number(p.superficie_m2) * TOLERANCIA_SUPERFICIE_PCT) : null;
   $('il-kpis').innerHTML = [
     ['Superficie del lote', n1(m.area), 'm²', `${n1(m.area / 10000)} ha`], ['Perímetro', n1(m.perimetro), 'm', `${m.lados.length} lados`],
     ['Centro (Este, Norte)', `${Math.round(centro[0])}`, '', `${Math.round(centro[1])} N`],
-    ['Lote mínimo', m.area >= LOTE_MINIMO_M2 ? 'Cumple' : 'No cumple', '', `${LOTE_MINIMO_M2} m² (Ley 3966/2010)`]
+    ['Lote mínimo', m.area >= LOTE_MINIMO_M2 ? 'Cumple' : 'No cumple', '', `${LOTE_MINIMO_M2} m² (Ley 3966/2010)`],
+    ['Superficie declarada (SNC)', p.superficie_m2 != null ? n1(p.superficie_m2) : '—', 'm²',
+      p.superficie_m2 == null ? 'Sin superficie declarada en el SNC' : difSuperficie <= tolSuperficie ? 'Coincide con el polígono' : `Difiere ${n1(difSuperficie)} m² del polígono`]
   ].map(([l, v, u, pie]) => `<div class="kpi-card"><div class="kpi-top"><div class="kpi-label">${esc(l)}</div></div><div class="kpi-value-row"><span class="kpi-value">${esc(v)}</span><span class="kpi-unit">${esc(u)}</span></div><div class="kpi-footer">${esc(pie)}</div></div>`).join('');
   $('il-lados').innerHTML = m.lados.map((l, i) => `<tr><td class="col-lead">${i + 1}</td><td class="col-num">${n1(l.largo)}</td><td class="il-lados">${Math.round(l.desde[0])}, ${Math.round(l.desde[1])}</td></tr>`).join('');
   $('il-dnit').innerHTML = c0 ? [
@@ -172,7 +184,8 @@ async function generar(f, actividad) {
     $('il-pout').querySelectorAll('.il-pout-color').forEach(e => { e.style.background = e.dataset.color; });
     $('il-pout-fuente').textContent = pout.fuente;
   }
-  const checks = verificaciones(actividad, { urbano, area: m.area, ladoMax: Math.max(...m.lados.map(l => l.largo)), edifDnit, construido, faltante, tieneCuenta: cs.length > 0, esRural: c0?.tipo === 'rural' });
+  const checks = verificaciones(actividad, { urbano, area: m.area, ladoMax: Math.max(...m.lados.map(l => l.largo)), edifDnit, construido, faltante,
+    tieneCuenta: cs.length > 0, esRural: c0?.tipo === 'rural', superficieDeclarada: p.superficie_m2 != null ? Number(p.superficie_m2) : null });
   const clase = { Conforme: 'status-ok', Observado: 'status-alert', Verificar: 'status-pending' };
   $('il-checks').innerHTML = checks.map(c => `<tr><td class="col-lead">${esc(c.item)}</td><td class="col-center"><span class="status-badge ${clase[c.resultado]}">${c.resultado}</span></td><td>${esc(c.detalle)}</td></tr>`).join('');
   $('il-act-nota').textContent = `${checks.filter(c => c.resultado === 'Conforme').length} conformes · ${checks.filter(c => c.resultado === 'Observado').length} observadas · ${checks.filter(c => c.resultado === 'Verificar').length} a verificar`;
