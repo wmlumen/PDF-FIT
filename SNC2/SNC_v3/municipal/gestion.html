@@ -6,14 +6,37 @@
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="/vendor/leaflet.css">
   <link rel="stylesheet" href="/css/plataforma.css">
+  <link rel="stylesheet" href="/css/morosidad.css">
+  <style>
+    .pf-nota { background: #e0f2fe; border: 1px solid #bae6fd; color: #075985; padding: 9px 12px; border-radius: 9px; font-size: 12.5px; margin: 0 0 14px; }
+    .uso-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 8px; margin: 8px 0 4px; }
+    .uso-op { border: 1px solid #cbd5e1; border-radius: 9px; padding: 8px 9px; background: #fff; }
+    .uso-op label { display: flex; gap: 7px; align-items: center; font-weight: 600; font-size: 12.5px; margin: 0; }
+    .uso-op input[type=number] { width: 100%; margin-top: 5px; }
+    .uso-op.off { opacity: .55; }
+    .clase { margin-top: 12px; border: 1px solid #cbd5e1; border-radius: 10px; overflow: hidden; }
+    .clase-head { padding: 10px 12px; color: #fff; font-weight: 700; font-size: 13.5px; }
+    .clase-body { padding: 10px 12px; background: #f8fafc; font-size: 12.5px; }
+    .clase-body ul { margin: 7px 0 0 16px; padding: 0; }
+    .clase-body li { margin: 3px 0; }
+    .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; }
+    .req-ok { color: #166534; } .req-var { color: #92400e; } .req-no { color: #475569; }
+    #kpis .gm-res { min-width: 150px; }
+    #mapa { height: 420px; }
+    .cuadrilla-tarjeta { display: grid; gap: 8px; margin-top: 10px; font-size: 12.5px; }
+    .ruta { margin: 6px 0 0 18px; padding: 0; }
+    .ruta li { margin: 4px 0; }
+    .ruta li.hecha { color: #166534; }
+    .ruta button { margin-left: 6px; }
+  </style>
 </head>
 <body>
   <header class="pf-cab">
     <div><h1 id="gm-titulo">Gestión municipal</h1><div class="pf-sub" id="gm-sub">Catastro distrital · locales y patentes · inspecciones · liquidaciones · planificación</div></div>
     <nav aria-label="Secciones">
-      <button type="button" data-v="locales" class="activo">Locales y patentes</button><button type="button" data-v="usos">Usos y actividades</button><button type="button" data-v="residencial">Zonas residenciales</button><button type="button" data-v="inspecciones">Inspecciones</button>
-      <button type="button" data-v="liquidaciones">Liquidaciones</button><button type="button" data-v="planificacion">Planificación</button><button type="button" data-v="avisos">Avisos a contribuyentes</button>
-      <a class="pf-boton sec" href="/municipal/">Portal</a>
+      <button type="button" data-v="locales" class="activo">Locales y patentes</button><button type="button" data-v="usos">Usos y actividades</button><button type="button" data-v="residencial">Zonas residenciales</button><button type="button" data-v="inspecciones">Inspecciones</button><button type="button" data-v="uso">Uso e inspector</button>
+      <button type="button" data-v="liquidaciones">Liquidaciones</button><button type="button" data-v="planificacion">Planificación</button><button type="button" data-v="morosidad">Cuentas y mora</button><button type="button" data-v="avisos">Avisos a contribuyentes</button>
+      <a class="pf-boton sec" href="/municipal/inconsistencias.html">Calidad de datos</a><a class="pf-boton sec" href="/municipal/">Portal</a>
     </nav>
   </header>
   <main>
@@ -56,6 +79,33 @@
           <label>Motivo<select name="motivo"><option>Patente vencida</option><option>Local sin patente</option><option>Comercio no declarado</option><option>Construcción no declarada</option><option>Denuncia</option><option>Otro</option></select></label>
           <label>Inspector (email)<input name="inspector" type="email" required></label><div class="pf-fila"><button class="pf-boton" type="submit">Asignar</button></div></form></div>
         <div class="pf-card"><h2>Inspecciones</h2><div class="pf-envoltura gm-alto"><table class="pf-tabla"><thead><tr><th>#</th><th>Motivo</th><th>Inspector</th><th>Estado</th><th>Resultado</th></tr></thead><tbody id="gm-insp"></tbody></table></div></div>
+
+        <!-- Lo que el personal ya relevó en terreno y lo que queda pendiente.
+             Se alimenta de los reportes que cargan los inspectores en la misma
+             página de campo (uso-inspector), así que acá se lee, no se carga. -->
+        <div class="pf-card">
+          <h2>Gestión de relevamiento</h2>
+          <p class="pf-sub">Avance del trabajo de campo: qué se relevó, quién lo hizo, cuándo y qué encontró. Lo pendiente es lo que todavía no tiene ningún reporte.</p>
+          <div class="gm-resumen" id="gr-avance"></div>
+          <div class="pf-fila">
+            <label>Inspector<select id="gr-insp-filtro"><option value="">Todos</option></select></label>
+            <label>Solo con hallazgos<input type="checkbox" id="gr-solo-hallazgos"></label>
+            <button class="pf-boton sec" type="button" id="gr-export">Exportar CSV</button>
+          </div>
+          <div class="pf-envoltura gm-alto" style="max-height:380px;overflow:auto">
+            <table class="pf-tabla">
+              <thead><tr><th>Fecha y hora</th><th>Inspector</th><th>Código</th><th>Usos relevados</th><th>Nuevos hallazgos</th></tr></thead>
+              <tbody id="gr-reportes"></tbody>
+            </table>
+          </div>
+          <div class="pf-envoltura" style="max-height:220px;overflow:auto">
+            <h3 class="pf-sub">Pendientes de relevar</h3>
+            <table class="pf-tabla">
+              <thead><tr><th>Código</th><th>Barrio / manzana</th><th>Cuadrilla</th><th></th></tr></thead>
+              <tbody id="gr-pendientes"></tbody>
+            </table>
+          </div>
+        </div>
       </div>
     </section>
     <section data-vista="liquidaciones" hidden>
@@ -68,11 +118,174 @@
       <div class="pf-card"><h2>Planificación urbana y territorial (POUT)</h2><p class="pf-sub">Leyes de creación, ordenanzas, plan de ordenamiento y declaraciones de impacto ambiental del municipio (fuente: MADES).</p><ul class="gm-docs" id="gm-docs"></ul>
         <p class="pf-sub">El área urbana aprobada (ejido) se ve en el visor Premium, opción «Cascos urbanos». La zonificación del POUT está en los planos PDF; para usarla en el mapa hay que digitalizarla.</p></div>
     </section>
+    <section data-vista="morosidad" hidden>
+      <div class="pf-card">
+        <h2>Cuentas corrientes catastrales y mora</h2>
+        <p class="mo-ficticio" id="mo-aviso"><strong>Datos ficticios.</strong> Cargando el aviso del generador…</p>
+        <p class="pf-sub">La Cta. Cte., el valor fiscal, el impuesto y la ubicación son reales (DNIT y SNC). El contribuyente, las fechas de pago y la deuda están inventados: la DNIT no publica propietario ni estado de pago.</p>
+        <div class="gm-resumen" id="mo-resumen"></div>
+        <div class="mo-escala" id="mo-escala"></div>
+      </div>
+      <div class="pf-card">
+        <h2>Tablas de control</h2>
+        <p class="pf-sub">Cada acción es una lista de trabajo, ordenada por lo que está por prescribir y vale más. Un pago parcial o un convenio firmado interrumpen la prescripción (ley 125/91, art. 165, incs. 4 y 5) y hacen correr un plazo nuevo de cinco años.</p>
+        <div class="mo-acciones" id="mo-acciones"></div>
+        <div class="pf-fila">
+          <label>Buscar <input id="mo-q" placeholder="Contribuyente, Cta. Cte., padrón, finca o documento"></label>
+          <label>Prescribe dentro de
+            <select id="mo-dias">
+              <option value="">cualquier plazo</option>
+              <option value="90">90 días</option>
+              <option value="180">180 días</option>
+              <option value="365">1 año</option>
+              <option value="730">2 años</option>
+            </select>
+          </label>
+          <label>Ordenar por
+            <select id="mo-orden">
+              <option value="urgencia">Urgencia</option>
+              <option value="prescripcion">Lo que antes prescribe</option>
+              <option value="deuda">Deuda exigible</option>
+              <option value="atraso">Años de atraso</option>
+              <option value="contribuyente">Contribuyente</option>
+            </select>
+          </label>
+          <button class="pf-boton sec" type="button" id="mo-csv">Exportar CSV</button>
+        </div>
+        <p class="pf-sub" id="mo-total"></p>
+        <div class="pf-envoltura gm-alto">
+          <table class="pf-tabla">
+            <thead><tr><th>Estado</th><th>Cuenta</th><th>Contribuyente</th><th>Último pago</th><th>Debía abonar</th><th>Atraso</th><th>Deuda exigible</th><th>Prescribe</th><th></th></tr></thead>
+            <tbody id="mo-tabla"></tbody>
+          </table>
+        </div>
+        <p class="pf-sub">Procedimiento completo y fundamento legal: <code>docs/COBRO_MOROSIDAD_CATASTRAL.md</code></p>
+      </div>
+    </section>
     <section data-vista="avisos" hidden>
       <div class="pf-card"><h2>Avisos a contribuyentes</h2><div id="gm-avisos"></div></div>
+    </section>
+    <section data-vista="uso" hidden>
+      <p class="pf-msg" id="ui-msg" role="status"></p>
+      <p class="pf-nota"><strong>Pilotaje local:</strong> los datos se guardan en este navegador (localStorage). En la versión municipal, este modelo se persistirá en el backend con auditoría y permisos.</p>
+
+      <div class="pf-card" style="margin-top:14px">
+        <h2>Cuadrillas y rutas de trabajo</h2>
+        <div class="pf-fila">
+          <label>Cuadrilla <select id="f-cuadrilla"><option value="">Todas las cuadrillas</option></select></label>
+          <button class="pf-boton sec" type="button" id="btn-nueva-cuadrilla">Nueva cuadrilla</button>
+        </div>
+        <div id="cuadrilla-info"></div>
+        <div id="form-cuadrilla" hidden>
+          <form id="f-cuadrilla-new" class="pf-form">
+            <div class="pf-fila">
+              <label>Nombre de la cuadrilla<input name="nombre" required placeholder="Cuadrilla Centro"></label>
+              <label>Responsable<input name="responsable" placeholder="Nombre o email"></label>
+            </div>
+            <div class="pf-fila">
+              <label>Barrios (separados por coma)<input name="barrios" placeholder="Centro, San Antonio"></label>
+              <label>Manzanas (separadas por coma)<input name="manzanas" placeholder="A, B, C"></label>
+            </div>
+            <div class="pf-fila">
+              <button class="pf-boton" type="submit">Crear y asignar ruta</button>
+              <button class="pf-boton sec" type="button" id="btn-cerrar-cuadrilla">Cancelar</button>
+            </div>
+          </form>
+        </div>
+      </div>
+
+      <section class="pf-grid">
+        <div class="pf-card">
+          <h2>Nuevo reporte de inspector</h2>
+          <form id="f-reporte" class="pf-form">
+            <div class="pf-fila">
+              <label>Código o referencia<input name="codigo" required placeholder="Ej.: PAR-0001"></label>
+              <label>Barrio<input name="barrio" placeholder="Centro"></label>
+              <label>Manzana<input name="manzana" placeholder="A"></label>
+            </div>
+            <div class="pf-fila">
+              <label>Departamento<input name="dpto" value="Presidente Hayes"></label>
+              <label>Distrito<input name="dist" value="Piribebuy"></label>
+              <label>Latitud<input name="lat" id="lat" type="number" step="0.000001" placeholder="-25.4"></label>
+              <label>Longitud<input name="lng" id="lng" type="number" step="0.000001" placeholder="-57.45"></label>
+            </div>
+            <fieldset>
+              <legend>Uso observado</legend>
+              <div id="usos-cb" class="uso-grid"></div>
+              <p class="pf-sub">Marcá cada uso y su área. Si no indica área, se asume 100 m².</p>
+            </fieldset>
+            <div class="pf-fila">
+              <label>Actividad económica
+                <select id="act-tipo">
+                  <option value="ninguna">Sin actividad / vivienda</option>
+                  <option value="vivienda">Vivienda</option>
+                  <option value="comercio">Comercio</option>
+                  <option value="industria">Industria</option>
+                  <option value="servicio">Servicios</option>
+                  <option value="mixto">Mixto</option>
+                  <option value="otro">Otra</option>
+                </select>
+              </label>
+              <label>Rubro / detalle<input id="act-rubro" placeholder="Ej.: Panadería, taller mecánico"></label>
+            </div>
+            <div class="pf-fila">
+              <label>Patente N.º<input id="patente-nro" placeholder="Opcional"></label>
+              <label>Estado de patente
+                <select id="patente-estado">
+                  <option>No aplica</option><option>Sin patente</option><option>Vigente</option><option>Vencida</option><option>Inhabilitada</option>
+                </select>
+              </label>
+            </div>
+            <div class="pf-fila">
+              <label>Cuadrilla asignada<select id="f-cuadrilla-form"><option value="">Sin asignar</option></select></label>
+            </div>
+            <div class="pf-fila">
+            <label>Inspector que releva
+              <select id="f-inspector"><option value="">Elegí un inspector…</option></select>
+            </label>
+            <label>Nuevos hallazgos
+              <input id="hallazgos" placeholder="Obra sin permiso, local no declarado, uso distinto al declarado...">
+            </label>
+          </div>
+
+          <label>Observaciones<textarea id="obs" rows="3" placeholder="Señalización, ocupantes, construcción, vecinos..."></textarea></label>
+            <div class="pf-fila">
+              <button class="pf-boton" type="submit">Registrar y clasificar</button>
+              <button class="pf-boton sec" type="button" id="btn-mipoint">Usar mi posición</button>
+            <button class="pf-boton sec" type="button" id="btn-ir">Cómo llegar</button>
+              <button class="pf-boton sec" type="button" id="btn-limpiar">Limpiar</button>
+            </div>
+          </form>
+          <div id="clasificacion"></div>
+        </div>
+        <div class="pf-card">
+          <h2>Mapa de parcelas</h2>
+          <div id="mapa" style="height:420px;border-radius:10px;overflow:hidden"></div>
+          <p class="pf-sub">Los colores indican el uso predominante. Toca el mapa para cargar coordenadas en el formulario.</p>
+        </div>
+      </section>
+      <div class="pf-card" style="margin-top:14px">
+        <h2>Resumen territorial</h2>
+        <div id="kpis" class="gm-resumen"></div>
+        <div class="pf-fila">
+          <label>Buscar<input id="buscar" placeholder="Código, barrio, rubro..."></label>
+          <label>Manzana<select id="f-manzana"><option value="">Todas</option></select></label>
+          <label>Barrio<select id="f-barrio"><option value="">Todos</option></select></label>
+          <button class="pf-boton sec" type="button" id="btn-export">Exportar CSV</button>
+        </div>
+        <div id="mananas"></div>
+        <div class="pf-envoltura gm-alto" style="max-height:440px;overflow:auto">
+          <table class="pf-tabla">
+            <thead><tr><th>Código</th><th>Barrio / manzana</th><th>Uso</th><th>Actividad</th><th>Patente</th><th>Clasificación</th><th>Cuadrilla</th><th></th></tr></thead>
+            <tbody id="tabla"></tbody>
+          </table>
+        </div>
+      </div>
     </section>
   </main>
   <script src="/vendor/leaflet.js"></script>
   <script type="module" src="/js/gestionMunicipal.js"></script>
+  <script type="module" src="/js/usoInspector.js?v=8"></script>
+  <script type="module" src="/js/morosidadControl.js"></script>
 </body>
 </html>

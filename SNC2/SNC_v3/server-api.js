@@ -6,6 +6,9 @@ import crypto from 'node:crypto';
 import jwt from 'jsonwebtoken';
 import bcrypt from 'bcrypt';
 import { PLANS, resolvePlan, canCreateProject, canCreateExpediente, canExport } from './js/plans.js';
+import { evaluarAccesoCatastro } from './js/catastroAccess.js';
+import { crearRouterAltaPago } from './js/onboardingPayments.v2.js';
+import { bootstrapAdminConfigurado } from './js/adminBootstrap.v2.js';
 import { calcularCatalogoCompleto } from './js/vepMetrics.js';
 import { evaluarRestriccionesAmbientales } from './js/ambientalEngine.js';
 import { evaluarCompatibilidadUso } from './js/poutEngine.js';
@@ -30,21 +33,33 @@ if (DB_BACKEND === 'firestore') {
   logger.debug('[DB] Usando backend SQLite');
 }
 const { dbAPI, migrateFromJson, runJsonMigration } = dbModule;
+// Módulo 9 — mesa de entrada. Estaba implementado en db.cjs pero sin ningún endpoint
+// que lo expusiera, así que el circuito de estados era inalcanzable desde la app.
+const WORKFLOW_EXPEDIENTE = dbModule.WORKFLOW_EXPEDIENTE || {};
+const transicionarExpediente = dbModule.transicionarExpediente || null;
+const exigeHomologacion = dbModule.exigeHomologacion || (() => false);
+const expediente_historial = dbModule.expediente_historial || null;
 // Fase 11 (auditoria estrategica de modelo de datos, 2026-10-23): solo existe
 // en el backend SQLite por ahora (db.cjs); con DB_BACKEND=firestore se omite
 // en vez de romper el arranque — ver docs/AUDITORIA_ESTRATEGICA_MODELO_DATOS_2026-10-23.md.
 const syncParcelasFromGeojson = dbModule.syncParcelasFromGeojson || (async () => []);
 
 import { sendRecoveryEmail, sendWelcomeEmail, sendAdminAlert } from './js/mailer.js';
-import * as redticketPkg from './js/redticket-api.cjs';
+import redticketPkg from './redticketRuntime.v2.cjs';
 import { verifyWebhook } from './js/redticket-payments.js';
 import { logger } from './js/logger.js';
 import * as oficial from './oficialCatastro.js';
 import * as dnit from './dnitServicio.js';
+import * as morosidad from './morosidadServicio.js';
+import * as identidad from './identidadServicio.js';
 import * as edificios from './edificiosServicio.js';
 import * as parcelario from './parcelarioLocal.js';
+import * as asentamientos from './asentamientosServicio.js';
 import * as municipio from './municipioServicio.js';
 import * as plataforma from './plataformaServicio.js';
+import * as invitacionesFunc from './invitacionesFuncionarioServicio.js';
+import { crearMunicipioFuncionariosDemoRouter } from './municipioFuncionariosDemoApi.v2.js';
+import * as lotesVinculados from './lotesVinculadosServicio.js';
 import * as gestion from './gestionMunicipalServicio.js';
 import * as ciudadano from './ciudadanoServicio.js';
 import * as patentesMunicipal from './municipalPatentesServicio.js';
@@ -53,8 +68,15 @@ import { colorearTerrarium } from './hipsometria.js';
 import * as curvas from './curvasServicio.js';
 import * as poutAma from './poutAmaServicio.js';
 import * as clima from './climaServicio.js';
+import { tileABbox } from './js/pmtilesGenerador.js';
+import { DEPARTAMENTOS_PY_DATA, DEPARTAMENTOS_NOMBRES } from './js/deptos-data.js';
 import * as escorrentia from './escorrentiaServicio.js';
 const { hasRedTicketConfig, createCharge, getCharge, getCheckoutByToken } = redticketPkg;
+// PM-16: módulos raster (GDAL, TiTiler, COG)
+const { execFile } = await import('node:child_process');
+const { promisify } = await import('node:util');
+const execFileAsync = promisify(execFile);
+const { promisifyGet, promisifyRun, promisifyQuery } = await import('./db.cjs');
 
 const PORT = ENV.PORT;
 const __dirname = join(process.cwd());
@@ -98,10 +120,26 @@ const PUBLIC_HTML_FILES = new Map([
   ['/lumen', 'lumen.html'],
   ['/login-directo.html', 'login-directo.html'],
   ['/login-safe.html', 'login-safe.html'],
-  ['/register.html', 'register.html'],
+  ['/register.html', 'planes.html'],
+  ['/planes.html', 'planes.html'],
   ['/recover.html', 'recover.html'],
   ['/terms.html', 'terms.html'],
-  ['/privacy.html', 'privacy.html']
+  ['/privacy.html', 'privacy.html'],
+  // Panel de herramientas y catálogo (registro de uso). Mismo espíritu que visor-3d:
+  // solo se publica el HTML, nunca la raíz del repositorio.
+  ['/panel-herramientas.html', 'panel-herramientas.html'],
+  ['/panel-herramientas', 'panel-herramientas.html'],
+  ['/herramientas.html', 'herramientas.html'],
+  ['/herramientas', 'herramientas.html'],
+  // Administración de la cuenta: dependencias y usuarios del organismo.
+  ['/cuenta.html', 'cuenta.html'],
+  ['/cuenta', 'cuenta.html'],
+  ['/terrain-profile-viewer.html', 'terrain-profile-viewer.html'],
+  ['/terrain-profile-viewer', 'terrain-profile-viewer.html'],
+  ['/integrado.html', 'integrado.html'],
+  ['/integrado', 'integrado.html'],
+  ['/integrate.js', 'integrate.js'],
+  ['/report_test.html', 'report_test.html']
 ]);
 
 for (const [route, file] of PUBLIC_HTML_FILES) {
@@ -111,8 +149,11 @@ for (const [route, file] of PUBLIC_HTML_FILES) {
 // Municipal app (presentación oficial Ley 3966/2010)
 // Informe municipal de un lote según su actividad (diseño basado en docs/disenos/dictamen-maqueta.html).
 app.get('/municipal/informe-lote.html', (req, res) => res.sendFile(join(__dirname, 'municipal', 'informe-lote.html')));
+app.get('/municipal/uso-inspector.html', (req, res) => res.sendFile(join(__dirname, 'municipal', 'uso-inspector.html')));
 app.get('/municipal/admin.html', (req, res) => res.sendFile(join(__dirname, 'municipal', 'admin.html')));
+app.get('/municipal/registro-funcionario.html', (req, res) => res.sendFile(join(__dirname, 'municipal', 'registro-funcionario.html')));
 app.get('/admin/plataforma.html', (req, res) => res.sendFile(join(__dirname, 'admin', 'plataforma.html')));
+app.get('/admin/capas.html', (req, res) => res.sendFile(join(__dirname, 'admin', 'capas.html')));
 app.get(['/municipal', '/municipal/', '/municipal/index.html', '/index-municipal.html'], (req, res) => {
   res.sendFile(join(__dirname, 'municipal', 'index.html'));
 });
@@ -176,6 +217,10 @@ app.use('/data/municipal', express.static(join(__dirname, 'data', '2.Municipal')
 app.use('/data/edificios', express.static(join(__dirname, 'data', 'edificios'), STATIC_OPTIONS));
 // Alias retrocompatible: /data/piribebuy → /data/municipal/piribebuy.
 app.use('/data/piribebuy', express.static(join(__dirname, 'data', '2.Municipal', 'piribebuy'), STATIC_OPTIONS));
+app.use('/data/snc_estadisticas', express.static(join(__dirname, 'data', 'snc_estadisticas'), STATIC_OPTIONS));
+// Referencias comerciales OSM (negocios/puntos de comercio del mapa) para uso-inspector.
+// Generado por scripts/descargar_comercios_osm.mjs. Solo lectura, datos abiertos OSM.
+app.use('/data/comercios_osm', express.static(join(__dirname, 'data', 'comercios_osm'), STATIC_OPTIONS));
 
 // Dependencias del frontend servidas localmente (sin depender de CDNs).
 // Whitelist explícita: nunca se sirve node_modules/ completo.
@@ -201,12 +246,18 @@ for (const [route, rel] of VENDOR_FILES) {
 // Font Awesome (CSS + webfonts): se sirve el paquete completo (solo CSS/fuentes).
 app.use('/vendor/fontawesome', express.static(join(__dirname, 'node_modules', '@fortawesome', 'fontawesome-free')));
 app.use('/vendor/maplibre', express.static(join(__dirname, 'vendor', 'maplibre'), STATIC_OPTIONS));
+// Lectura de GeoTIFF en el navegador. Se sirve el dist completo y no el bundle suelto
+// porque georaster carga sus web workers como archivos hermanos.
+app.use('/vendor/georaster', express.static(join(__dirname, 'node_modules', 'georaster', 'dist')));
+app.use('/vendor/georaster-layer', express.static(join(__dirname, 'node_modules', 'georaster-layer-for-leaflet', 'dist')));
 
+// Los webhooks necesitan el cuerpo binario original para verificar HMAC antes de parsear JSON.
+app.use('/api/payments/redticket/webhook', express.raw({ type: 'application/json', limit: '64kb' }));
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 
 if (process.argv.includes('--migrate')) {
-  runJsonMigration().then(() => dbAPI.users.ensureAdmin()).then(() => {
+  runJsonMigration().then(() => bootstrapAdminConfigurado({ users: dbAPI.users, email: process.env.SNC_INITIAL_ADMIN_EMAIL, logger })).then(() => {
     logger.debug('[MIGRATE] Migración completada');
     // keep process alive for server start if needed after script finishes
   }).catch(err => {
@@ -214,7 +265,7 @@ if (process.argv.includes('--migrate')) {
   });
 } else {
   setImmediate(() => {
-    dbAPI.users.ensureAdmin().then(() => {
+    bootstrapAdminConfigurado({ users: dbAPI.users, email: process.env.SNC_INITIAL_ADMIN_EMAIL, logger }).then(() => {
       logger.debug('[BOOT] Inicialización de usuarios completada');
     }).catch(err => logger.error('[BOOT] Error inicializando usuarios:', err));
   });
@@ -395,7 +446,11 @@ app.use((req, res, next) => {
   res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   res.setHeader('Permissions-Policy', 'geolocation=(), microphone=(), camera=()');
-  res.setHeader('Content-Security-Policy', "default-src 'none'; script-src 'self' https://cdn.tailwindcss.com https://unpkg.com https://cdnjs.cloudflare.com https://cdn.jsdelivr.net; style-src 'self' https://unpkg.com https://cdnjs.cloudflare.com https://cdn.jsdelivr.net; img-src 'self' data: https:; font-src 'self' https://cdnjs.cloudflare.com https://cdn.jsdelivr.net; connect-src 'self' https://www.catastro.gov.py https://firestore.googleapis.com https://secure.retarget.com https://api.redticket.com.py; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self' https://secure.retarget.com https://api.redticket.com.py;");
+  // El visor 3D aplica estilos en línea (paneles, marcadores y MapLibre);
+  // se permite 'unsafe-inline' solo para esa página. El resto del sitio mantiene la CSP estricta.
+  const cspBase = "default-src 'none'; script-src 'self' https://cdn.tailwindcss.com https://unpkg.com https://cdnjs.cloudflare.com https://cdn.jsdelivr.net; style-src 'self' https://unpkg.com https://cdnjs.cloudflare.com https://cdn.jsdelivr.net; img-src 'self' data: https:; font-src 'self' https://cdnjs.cloudflare.com https://cdn.jsdelivr.net; connect-src 'self' https://www.catastro.gov.py https://firestore.googleapis.com https://secure.retarget.com https://api.redticket.com.py; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self' https://secure.retarget.com https://api.redticket.com.py;";
+  const csp = cspBase.replace("style-src 'self'", `style-src 'self' ${/^\/visor-3d\.html/.test(req.path) ? "'unsafe-inline' " : ""}`);
+  res.setHeader('Content-Security-Policy', csp);
   if (ENV.NODE_ENV === 'production') {
     res.setHeader('Strict-Transport-Security', 'max-age=63072000; includeSubDomains; preload');
   }
@@ -518,6 +573,42 @@ app.get('/api/v3/hidrografia', (req, res) => {
 // ENDPOINT CAMBIO CLIMÁTICO Y DECISION INTELLIGENCE (SNC-CC, Tarea CC-01)
 // GET /api/v3/clima/tiempo?lat=-25.46&lng=-57.04
 // ==========================================
+// PM-02: indica si la instancia corre en modo demostración (datos de ejemplo)
+// PM-34: Informe del lugar (usa los módulos de zona fronteriza, GNSS y clima)
+app.get('/api/v3/lugar/informe', async (req, res) => {
+  try {
+    const { lat, lng, dptoCd, distrito } = req.query;
+    const out = { dptoCd: dptoCd || 'ALL', distrito: distrito || null };
+    if (lat !== undefined && lng !== undefined) {
+      const zf = (await import('./js/zonaFronteriza.js')).evaluarZonaFronteriza([Number(lng), Number(lat)]);
+      out.zonaFronteriza = zf;
+    }
+    if (dptoCd) {
+      const dep = DEPARTAMENTOS_PY_DATA[dptoCd];
+      if (dep) out.departamento = { nombre: dep.nombre, cota: dep.cota, cuenca: dep.cuenca, iriNivel: dep.iriNivel, iriVal: dep.iriVal, pob: dep.pob };
+    }
+    if (lat !== undefined && lng !== undefined) {
+      try {
+        const clima = await (await import('./climaServicio.js')).obtenerTiempoActual(Number(lat), Number(lng));
+        out.clima = { actual: clima.actual, fuente: clima.fuente };
+      } catch {}
+    }
+    res.json({ status: 'ok', informe: out });
+  } catch (e) {
+    logger.error('informe lugar error', e);
+    res.status(400).json({ error: e.message });
+  }
+});
+
+app.get('/api/v3/config/demo', (req, res) => {
+  res.json({
+    demo: true,
+    motivo: 'Instancia de demostración: los datos catastrales y climáticos son de ejemplo.',
+    oficial: 'https://www.catastro.gov.py/',
+    aclaracion: 'Herramienta de apoyo técnico. La validación oficial corresponde a la autoridad competente.'
+  });
+});
+
 app.get('/api/v3/clima/tiempo', async (req, res) => {
   try {
     const { lat, lng } = req.query;
@@ -566,7 +657,59 @@ app.get('/api/v3/clima/lluvia-historica', async (req, res) => {
 });
 
 // ==========================================
-// ENDPOINT COEFICIENTE DE ESCORRENTÍA AUTOMÁTICO (Sim. hidrológica, visor-3d.html)
+// FUENTES HIDROLÓGICAS — CUENCA DEL PLATA (GRD)
+// GET /api/v3/clima/fuentes-hidrologicas
+// ==========================================
+app.get('/api/v3/clima/fuentes-hidrologicas', (req, res) => {
+  try {
+    return res.json({ status: 'ok', ...clima.fuentesHidrologicas() });
+  } catch (e) {
+    logger.error('clima fuentes hidrologicas error', e);
+    return res.status(400).json({ error: e.message });
+  }
+});
+
+// ==========================================
+// LLUVIA POR REGIÓN — ERA5-LAND / CUENCA DEL PLATA (GRD)
+// GET /api/v3/clima/lluvia-region?lat=&lng=
+// ==========================================
+app.get('/api/v3/clima/lluvia-region', async (req, res) => {
+  try {
+    const { lat, lng } = req.query;
+    if (lat === undefined || lng === undefined) {
+      return res.status(400).json({ error: 'Parámetros requeridos: lat y lng' });
+    }
+    const data = await clima.obtenerLluviaRegion({ lat, lng });
+    return res.json(data);
+  } catch (e) {
+    logger.error('clima lluvia region error', e);
+    return res.status(400).json({ error: e.message });
+  }
+});
+
+// ==========================================
+// DATOS HIDROLÓGICOS DEL RÍO PARAGUAY (DMH / MADES)
+// GET /api/v3/clima/hidrologia-py  (o ?solo=estaciones)
+// ==========================================
+app.get('/api/v3/clima/hidrologia-py', (req, res) => {
+  try {
+    const ruta = join(__dirname, 'data', 'clima', 'hidrologia_py.json');
+    if (!existsSync(ruta)) {
+      return res.status(404).json({ error: 'Datos hidrológicos no disponibles. Ejecutá scripts/recopilar-hidrologia.py' });
+    }
+    const data = JSON.parse(readFileSync(ruta, 'utf8'));
+    res.setHeader('Cache-Control', 'public, max-age=1800');
+    return res.json(data);
+  } catch (e) {
+    logger.error('hidrologia py error', e);
+    return res.status(500).json({ error: e.message });
+  }
+});
+
+// ==========================================
+// FUENTES HIDROLÓGICAS — CUENCA DEL PLATA (GRD)
+// GET /api/v3/clima/fuentes-hidrologicas
+// ==========================================
 // GET /api/v3/clima/escorrentia?lat=&lng=
 // ==========================================
 app.get('/api/v3/clima/escorrentia', (req, res) => {
@@ -769,7 +912,7 @@ app.get('/api/v3/clima/ciencia/status', async (req, res) => {
 let magManagerInstance = null;
 async function getMagManager() {
   if (!magManagerInstance) {
-    const { db } = await import('/c/Users/HP 250 G10/Documents/GITHUT/SNC2/SNC_v3/cacheDb.js');
+    const { db } = await import('./cacheDb.js');
     const { MagSyncManager } = await import('./magSync.js');
     magManagerInstance = new MagSyncManager(db);
   }
@@ -886,11 +1029,159 @@ app.get('/api/auth/me', authMiddleware, async (req, res) => {
   }
 });
 
+app.get('/api/auth/catastro-access', authMiddleware, async (req, res) => {
+  try {
+    const user = await dbAPI.users.findById(req.user.userId);
+    if (!user || user.status !== 'active') {
+      return res.status(403).json({ code: 'ACCOUNT_INACTIVE', error: 'La cuenta no está activa.' });
+    }
+    const payments = await dbAPI.payments.list();
+    const acceso = evaluarAccesoCatastro({ usuario: user, pagos: payments });
+    if (!acceso.permitido) {
+      return res.status(403).json({ code: 'PAYMENT_REQUIRED', error: 'Catastro requiere un pago activo. El período mensual o anual debe estar vigente.', acceso });
+    }
+    return res.json({ acceso });
+  } catch (error) {
+    logger.error('[AUTH] catastro access check failed:', error);
+    return res.status(503).json({ code: 'ACCESS_CHECK_UNAVAILABLE', error: 'No se pudo verificar el acceso.' });
+  }
+});
+
+// ── PM-11/PM-13/PM-14: Notificaciones persistentes ──
+app.get('/api/v3/notificaciones', authMiddleware, (req, res) => {
+  try {
+    const { soloNoLeidas, limite } = req.query;
+    const lista = dbAPI.notifications.listar(req.user.userId, {
+      soloNoLeidas: soloNoLeidas === '1' || soloNoLeidas === 'true',
+      limite: Number(limite) || 50
+    });
+    res.json({ notificaciones: lista, noLeidas: dbAPI.notifications.contarNoLeidas(req.user.userId) });
+  } catch (e) {
+    logger.error('notificaciones listar error', e);
+    res.status(500).json({ error: 'No se pudieron obtener las notificaciones' });
+  }
+});
+
+app.post('/api/v3/notificaciones', authMiddleware, (req, res) => {
+  try {
+    const { tipo = 'general', titulo, mensaje, expediente_id = null } = req.body || {};
+    if (!titulo || !mensaje) return res.status(400).json({ error: 'Título y mensaje son requeridos' });
+    const n = dbAPI.notifications.crear({
+      user_id: req.user.userId,
+      tipo: String(tipo).slice(0, 40),
+      titulo: String(titulo).slice(0, 200),
+      mensaje: String(mensaje).slice(0, 2000),
+      expediente_id
+    });
+    res.status(201).json({ notificacion: n });
+  } catch (e) {
+    logger.error('notificaciones crear error', e);
+    res.status(500).json({ error: 'No se pudo crear la notificación' });
+  }
+});
+
+app.patch('/api/v3/notificaciones/:id/leida', authMiddleware, (req, res) => {
+  try {
+    const n = dbAPI.notifications.marcarLeida(req.params.id, req.user.userId);
+    if (!n) return res.status(404).json({ error: 'Notificación no encontrada' });
+    res.json({ notificacion: n });
+  } catch (e) {
+    logger.error('notificaciones marcar error', e);
+    res.status(500).json({ error: 'No se pudo marcar la notificación' });
+  }
+});
+
+app.post('/api/v3/notificaciones/leidas', authMiddleware, (req, res) => {
+  try {
+    res.json(dbAPI.notifications.marcarTodasLeidas(req.user.userId));
+  } catch (e) {
+    logger.error('notificaciones marcar todas error', e);
+    res.status(500).json({ error: 'No se pudieron marcar las notificaciones' });
+  }
+});
+
+app.delete('/api/v3/notificaciones/:id', authMiddleware, (req, res) => {
+  try {
+    res.json(dbAPI.notifications.borrar(req.params.id, req.user.userId));
+  } catch (e) {
+    logger.error('notificaciones borrar error', e);
+    res.status(500).json({ error: 'No se pudo borrar la notificación' });
+  }
+});
+
+// ── PM-10/PM-12: Jerarquía de cuentas ──
+app.get('/api/v3/cuenta/subcuentas', authMiddleware, (req, res) => {
+  try {
+    res.json({ subcuentas: dbAPI.accountHierarchy.subcuentas(req.user.userId) });
+  } catch (e) {
+    logger.error('subcuentas error', e);
+    res.status(500).json({ error: 'No se pudieron obtener las subcuentas' });
+  }
+});
+
+app.get('/api/v3/cuenta/padre', authMiddleware, (req, res) => {
+  try {
+    res.json({ padre: dbAPI.accountHierarchy.padre(req.user.userId) });
+  } catch (e) {
+    logger.error('padre error', e);
+    res.status(500).json({ error: 'No se pudo obtener la cuenta padre' });
+  }
+});
+
+app.post('/api/v3/cuenta/subcuentas', authMiddleware, (req, res) => {
+  try {
+    const { child_id, relation = 'subcuenta' } = req.body || {};
+    if (!child_id) return res.status(400).json({ error: 'child_id es requerido' });
+    const h = dbAPI.accountHierarchy.vincular(req.user.userId, child_id, String(relation).slice(0, 40));
+    res.status(201).json({ vinculo: h });
+  } catch (e) {
+    logger.error('vincular error', e);
+    res.status(500).json({ error: 'No se pudo vincular la cuenta' });
+  }
+});
+
+app.delete('/api/v3/cuenta/subcuentas/:id', authMiddleware, (req, res) => {
+  try {
+    res.json(dbAPI.accountHierarchy.desvincular(req.params.id));
+  } catch (e) {
+    logger.error('desvincular error', e);
+    res.status(500).json({ error: 'No se pudo desvincular la cuenta' });
+  }
+});
+
+// ── PM-15: Preferencias de aviso por correo ──
+app.get('/api/v3/cuenta/preferencias', authMiddleware, (req, res) => {
+  try {
+    res.json({ preferencias: dbAPI.notificationPrefs.obtener(req.user.userId) });
+  } catch (e) {
+    logger.error('preferencias error', e);
+    res.status(500).json({ error: 'No se pudieron obtener las preferencias' });
+  }
+});
+
+app.patch('/api/v3/cuenta/preferencias', authMiddleware, (req, res) => {
+  try {
+    const campos = {};
+    if (req.body?.email_vencimiento !== undefined) campos.email_vencimiento = req.body.email_vencimiento ? 1 : 0;
+    if (req.body?.email_cambio_estado !== undefined) campos.email_cambio_estado = req.body.email_cambio_estado ? 1 : 0;
+    if (req.body?.email_novedades !== undefined) campos.email_novedades = req.body.email_novedades ? 1 : 0;
+    res.json({ preferencias: dbAPI.notificationPrefs.actualizar(req.user.userId, campos) });
+  } catch (e) {
+    logger.error('preferencias actualizar error', e);
+    res.status(500).json({ error: 'No se pudieron actualizar las preferencias' });
+  }
+});
+
 app.patch('/api/auth/me', authMiddleware, async (req, res) => {
   try {
     const name = String(req.body?.name || '').trim().slice(0, 120);
     if (!name) return res.status(400).json({ error: 'Nombre requerido' });
-    await dbAPI.users.updateMembership(req.user.userId, { name });
+    const cambios = { name };
+    // La matrícula es opcional, pero si viene se guarda: el anexo 551 la pide en REG_PROF.
+    if (req.body?.matricula !== undefined) {
+      cambios.matricula = String(req.body.matricula || '').trim().slice(0, 60);
+    }
+    await dbAPI.users.updateMembership(req.user.userId, cambios);
     const user = await dbAPI.users.findById(req.user.userId);
     const { password_hash, password_hash_v2, ...safeUser } = user || {};
     res.json({ user: safeUser });
@@ -914,6 +1205,29 @@ app.post('/api/map/snc-toggle', authMiddleware, async (req, res) => {
     res.status(500).json({ error: 'Error validando acceso a capa SNC' });
   }
 });
+
+// Flujo v2 de alta y cobro: requiere plan pagado y no emite sesión antes del pago.
+// También toma el webhook y la URL de retorno antes de los handlers heredados.
+app.use(crearRouterAltaPago({
+  express,
+  dbAPI,
+  plans: PLANS,
+  resolvePlan,
+  hasRedTicketConfig,
+  createCharge,
+  getCharge,
+  verifyWebhook,
+  authMiddleware,
+  adminMiddleware,
+  getRedTicketConfig: redticketPkg.status,
+  setRedTicketApiBaseUrl: redticketPkg.setApiBaseUrl,
+  simulatorEnabled: () => ENV.NODE_ENV !== 'production' && process.env.SNC_REDTICKET_SIMULATOR === 'true',
+  hashPasswordBcrypt,
+  verifyPassword,
+  enforcePasswordPolicy,
+  jwtSecret: JWT_SECRET,
+  logger
+}));
 
 app.get('/api/plans', async (req, res) => {
   try { res.json(await dbAPI.plans.list(true)); }
@@ -963,6 +1277,15 @@ app.post('/api/auth/login', async (req, res) => {
       valid = legacyHash === user.password_hash;
     }
     if (!valid) return res.status(401).json({ error: 'Credenciales inválidas' });
+
+    const pagos = await dbAPI.payments.list();
+    const accesoCatastro = evaluarAccesoCatastro({ usuario: user, pagos });
+    if (!accesoCatastro.permitido) {
+      return res.status(403).json({
+        code: 'PAYMENT_REQUIRED',
+        error: 'Usuario y contraseña válidos, pero Catastro requiere un pago activo dentro de su período mensual o anual.'
+      });
+    }
 
     // Migración a bcrypt v2 en segundo plano (si el usuario era legacy).
     if (!user.password_hash_v2) {
@@ -1319,7 +1642,8 @@ app.post('/api/projects', authMiddleware, async (req, res) => {
     const rows = await dbAPI.projects.findByUser(req.user.userId);
     const projectsCount = rows.length;
     const user = await dbAPI.users.findByEmail(req.user.email);
-    if (!canCreateProject(user?.plan, projectsCount)) {
+    const esAdminSinLimite = user?.role === 'admin' || user?.role === 'superadmin';
+    if (!esAdminSinLimite && !canCreateProject(user?.plan, projectsCount)) {
       return res.status(403).json({ error: 'Límite de proyectos alcanzado para tu plan', code: 'PLAN_LIMIT' });
     }
     const { name } = req.body || {};
@@ -1455,7 +1779,8 @@ app.post('/api/projects/:projectId/expedientes', authMiddleware, async (req, res
     const rows = await dbAPI.expedientes.findByProject(req.params.projectId);
     const expedientesCount = rows.length;
     const user = await dbAPI.users.findByEmail(req.user.email);
-    if (!canCreateExpediente(user?.plan, expedientesCount)) {
+    const esAdminSinLimite = user?.role === 'admin' || user?.role === 'superadmin';
+    if (!esAdminSinLimite && !canCreateExpediente(user?.plan, expedientesCount)) {
       return res.status(403).json({ error: 'Límite de expedientes alcanzado para tu plan', code: 'PLAN_LIMIT' });
     }
     const { name, state_json } = req.body || {};
@@ -1479,6 +1804,78 @@ app.post('/api/projects/:projectId/expedientes', authMiddleware, async (req, res
   } catch (err) {
     logger.error('create expediente error', err);
     res.status(500).json({ error: 'Error creando expediente' });
+  }
+});
+
+// ─── Circuito de estados del expediente (Módulo 9) ───────────────────────────
+// Quien puede llevar el expediente a cada estado. La homologación municipal la
+// resuelve el municipio, no el profesional que la solicita.
+const ROLES_MUNICIPALES = new Set(['admin_municipal', 'admin', 'superadmin']);
+const ESTADOS_SOLO_MUNICIPIO = new Set(['MESA_ENTRADA', 'RECHAZADO']);
+
+async function expedienteDelUsuario(id, userId) {
+  const expediente = await dbAPI.expedientes.findById(id);
+  if (!expediente) return { error: 404 };
+  const project = await dbAPI.projects.findById(expediente.project_id);
+  if (!project) return { error: 404 };
+  return { expediente, project, esPropio: project.user_id === userId };
+}
+
+app.get('/api/expedientes/:id/estado', authMiddleware, async (req, res) => {
+  try {
+    const { expediente, esPropio, error } = await expedienteDelUsuario(req.params.id, req.user.userId);
+    if (error) return res.status(error).json({ error: 'Expediente no encontrado' });
+    const user = await dbAPI.users.findById(req.user.userId);
+    if (!esPropio && !ROLES_MUNICIPALES.has(user?.role)) return res.status(403).json({ error: 'Sin acceso a este expediente' });
+
+    const estado = expediente.estado || 'BORRADOR';
+    const historial = expediente_historial ? await expediente_historial.list(req.params.id) : [];
+    res.json({
+      estado,
+      siguientes: WORKFLOW_EXPEDIENTE[estado]?.siguiente || [],
+      requiereHomologacion: exigeHomologacion(expediente.name),
+      historial: (historial || []).map(h => ({
+        seq: h.seq, accion: h.accion, desde: h.estado_desde, hacia: h.estado_hacia,
+        actor: h.actor_email, fecha: h.created_at
+      }))
+    });
+  } catch (error) {
+    logger.error('estado expediente error', error);
+    res.status(500).json({ error: 'No se pudo leer el estado del expediente' });
+  }
+});
+
+app.post('/api/expedientes/:id/transicion', authMiddleware, async (req, res) => {
+  try {
+    if (!transicionarExpediente) return res.status(501).json({ error: 'Circuito de estados no disponible en este backend' });
+    const hacia = String(req.body?.hacia || '').toUpperCase();
+    if (!WORKFLOW_EXPEDIENTE[hacia]) return res.status(400).json({ error: `Estado desconocido: ${hacia}` });
+
+    const { expediente, esPropio, error } = await expedienteDelUsuario(req.params.id, req.user.userId);
+    if (error) return res.status(error).json({ error: 'Expediente no encontrado' });
+    const user = await dbAPI.users.findById(req.user.userId);
+    const esMunicipal = ROLES_MUNICIPALES.has(user?.role);
+    if (!esPropio && !esMunicipal) return res.status(403).json({ error: 'Sin acceso a este expediente' });
+
+    // Aprobar o rechazar la homologación es potestad del municipio: el profesional
+    // puede pedirla, no resolverla.
+    const resolviendoHomologacion = (expediente.estado === 'HOMOLOGACION_MUNICIPAL') && ESTADOS_SOLO_MUNICIPIO.has(hacia);
+    if (resolviendoHomologacion && !esMunicipal) {
+      return res.status(403).json({ error: 'Solo el municipio puede aprobar o rechazar la homologación' });
+    }
+
+    const resultado = await transicionarExpediente(req.params.id, hacia, { id: user?.id, email: user?.email }, {
+      accion: req.body?.accion || undefined,
+      diff: req.body?.observacion ? { observacion: String(req.body.observacion).slice(0, 500) } : undefined
+    });
+    res.json({ ok: true, estado: hacia, resultado });
+  } catch (error) {
+    if (error.code === 'TRANSICION_INVALIDA') {
+      return res.status(409).json({ error: error.message, desde: error.desde, hacia: error.hacia });
+    }
+    if (error.code === 'NOT_FOUND') return res.status(404).json({ error: 'Expediente no encontrado' });
+    logger.error('transicion expediente error', error);
+    res.status(500).json({ error: 'No se pudo cambiar el estado del expediente' });
   }
 });
 
@@ -2031,6 +2428,25 @@ app.get('/api/v3/oficial/parcelas', (req, res) => responderOficial(res, oficial.
 const responderLocal = (res, fn) => { try { res.setHeader('Cache-Control', 'private, max-age=600'); res.json(fn()); } catch (e) { res.status(e.status || 500).json({ ok: false, error: e.message }); } };
 app.get('/api/v3/parcelario/vista', (req, res) => responderLocal(res, () => parcelario.parcelasEnVista(req.query)));
 app.get('/api/v3/edificios/vista', (req, res) => responderLocal(res, () => edificios.edificiosEnVista(req.query, parcelario.distritosEnVista(req.query))));
+app.get('/api/v3/asentamientos/vista', async (req, res) => {
+  try {
+    res.setHeader('Cache-Control', 'private, max-age=600');
+    res.json(await asentamientos.asentamientosEnVista(req.query));
+  } catch (e) {
+    res.status(e.status || 502).json({ ok: false, error: e.message });
+  }
+});
+// PM-36: Mosaicos vectoriales teselados por demanda para edificios y parcelas
+app.get('/api/v3/teselas/vector/:capa/:z/:x/:y.geojson', (req, res) => {
+  try {
+    const { capa, z, x, y } = req.params;
+    const [west, south, east, north] = tileABbox(Number(z), Number(x), Number(y));
+    const bbox = { minX: west, minY: south, maxX: east, maxY: north };
+    if (capa === 'edificios') return responderLocal(res, () => edificios.edificiosEnVista(bbox, parcelario.distritosEnVista(bbox)));
+    if (capa === 'parcelas') return responderLocal(res, () => parcelario.parcelasEnVista(bbox));
+    res.status(404).json({ error: 'Capa vectorial no encontrada' });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
 // Tablero de gestión catastral del municipio (portal municipal) y sus listas de trabajo.
 app.get('/api/v3/municipio/tablero', async (req, res) => {
   try { res.json(await municipio.tablero(req.query)); } catch (e) { res.status(e.status || 500).json({ ok: false, error: e.message }); }
@@ -2039,6 +2455,20 @@ app.get('/api/v3/municipio/archivo', (req, res) => {
   try { const a = municipio.archivo(req.query); res.attachment(a.nombre).type('text/csv').send(a.contenido); }
   catch (e) { res.status(e.status || 500).json({ ok: false, error: e.message }); }
 });
+const resolverAutoridadFuncionarioDemo = async req => {
+  let user = await dbAPI.users.findById(req.user?.userId);
+  if ((!user || !user.id) && req.user?.email) user = await dbAPI.users.findByEmail(req.user.email);
+  if (!user?.id || user.status !== 'active') return null;
+  const codigo = String(user.id);
+  if (['superadmin', 'admin', 'admin_municipal'].includes(user.role)) return { codigo, area_id: null, rol: user.role };
+  const acceso = await plataforma.accesoDe(user.email);
+  if (acceso.cliente?.id === 'municipio_demo' && acceso.rol === 'admin_cliente' && acceso.habilitado && acceso.dependencia?.id) {
+    return { codigo, area_id: acceso.dependencia.id, rol: 'jefe_area' };
+  }
+  return null;
+};
+app.use('/api/v3/funcionarios-demo', crearMunicipioFuncionariosDemoRouter(express, { authMiddleware, resolveAuthority: resolverAutoridadFuncionarioDemo }));
+
 // ─── Administración de la plataforma (plataformaServicio.js) ─────────────────────────────────────
 // Rutas nuevas: usan authMiddleware/adminMiddleware sin modificarlos (zonas congeladas por la auditoría).
 const soloGeneral = (req, res, next) => (['superadmin', 'admin', 'soporte_plataforma'].includes(req.member?.role) ? next() : res.status(403).json({ ok: false, error: 'Solo la administración general de la plataforma' }));
@@ -2072,6 +2502,230 @@ app.post('/api/v3/mi-cliente/dependencias', authMiddleware, adminDeCliente, (req
 app.delete('/api/v3/mi-cliente/dependencias/:dependenciaId', authMiddleware, adminDeCliente, (req, res) => responderPlat(res, plataforma.quitarDependencia(req.clienteId, req.params.dependenciaId)));
 app.post('/api/v3/mi-cliente/pagos', authMiddleware, adminDeCliente, (req, res) => responderPlat(res, plataforma.informarPago(req.clienteId, req.body || {}, req.user?.email)));
 
+// ─── Enlace compartible de registro de funcionarios (vinculado a esta cuenta) ──
+// El admin de la municipalidad genera un vínculo; quien lo abre se registra y queda
+// vinculado al cliente (municipalidad) y a la dependencia del enlace, con cuenta de login.
+// Público: GET .../registro?cliente_id=&invitacion=  (valida sin consumir)
+//          POST .../registro {cliente_id, invitacion, nombre, email, password, cedula?, dependencia_id?, rol?}
+const invResp = (res, p) => Promise.resolve(p).then(d => res.json(d)).catch(e => res.status(e.status || 500).json({ ok: false, error: e.message }));
+const limiterInv = new Map();
+const limitarInvitacion = (req, res, next) => {
+  const ip = req.ip || req.socket?.remoteAddress || 'unknown';
+  const now = Date.now();
+  const prev = limiterInv.get(ip);
+  if (prev && now - prev.startedAt < 3600000 && prev.count >= 40) return res.status(429).json({ ok: false, error: 'Demasiados intentos. Espere un momento.' });
+  const entry = prev && now - prev.startedAt < 3600000 ? prev : { startedAt: now, count: 0 };
+  entry.count += 1; limiterInv.set(ip, entry);
+  if (limiterInv.size > 10000) limiterInv.delete(limiterInv.keys().next().value);
+  next();
+};
+app.post('/api/v3/mi-cliente/invitaciones', authMiddleware, adminDeCliente, (req, res) =>
+  invResp(res, invitacionesFunc.crearInvitacion(req.clienteId, req.body || {}, req.user?.email)));
+app.get('/api/v3/mi-cliente/invitaciones', authMiddleware, adminDeCliente, (req, res) =>
+  invResp(res, invitacionesFunc.listarInvitaciones(req.clienteId).then(list => ({ ok: true, invitaciones: list }))));
+app.post('/api/v3/mi-cliente/invitaciones/revocar', authMiddleware, adminDeCliente, async (req, res) => {
+  try { res.json(await invitacionesFunc.revocarInvitacion(req.clienteId, req.body?.invitacion || '')); }
+  catch (e) { res.status(e.status || 500).json({ ok: false, error: e.message }); }
+});
+app.get('/api/v3/mi-cliente/invitaciones/registro', limitarInvitacion, async (req, res) => {
+  try {
+    const ctx = await invitacionesFunc.validarInvitacion(req.query.invitacion || req.query.token || '', req.query.cliente_id || null);
+    res.json({ ok: true, ...ctx });
+  } catch (e) { res.status(e.status || 500).json({ ok: false, error: e.message }); }
+});
+app.post('/api/v3/mi-cliente/invitaciones/registro', limitarInvitacion, async (req, res) => {
+  // Honeypot anti-bot (igual que la demo): si viene "website" lleno, fingimos éxito sin crear nada.
+  if (String(req.body?.website || '').trim()) return res.status(201).json({ ok: true });
+  try {
+    const b = req.body || {};
+    const token = String(b.invitacion || b.token || '').trim();
+    const clienteEsperado = String(b.cliente_id || '').trim() || null;
+    const ctx = await invitacionesFunc.validarInvitacion(token, clienteEsperado);
+
+    const email = String(b.email || '').trim().toLowerCase();
+    const nombre = String(b.nombre || b.name || '').trim().slice(0, 120);
+    const password = String(b.password || '');
+    if (!nombre || nombre.length < 3) return res.status(400).json({ ok: false, error: 'Ingrese su nombre completo.' });
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return res.status(400).json({ ok: false, error: 'Email inválido.' });
+    const pw = enforcePasswordPolicy(password);
+    if (!pw.ok) return res.status(400).json({ ok: false, error: pw.reason });
+
+    // La cuenta de login no debe existir todavía.
+    const existente = await dbAPI.users.findByEmail(email);
+    if (existente) return res.status(409).json({ ok: false, error: 'Ese correo ya tiene una cuenta. Inicie sesión o recupere su contraseña.' });
+    // Ni estar vinculado a otra municipalidad.
+    const accOtro = await plataforma.accesoDe(email).catch(() => null);
+    if (accOtro?.cliente && accOtro.cliente.id !== ctx.cliente_id) return res.status(409).json({ ok: false, error: 'Ese correo ya está vinculado a otra municipalidad.' });
+
+    const rol = ['tecnico', 'consulta'].includes(String(b.rol || '')) ? String(b.rol) : ctx.rol_defecto;
+    let depId = ctx.dependencia_id || null;
+    if (b.dependencia_id) {
+      const dep = (ctx.dependencias || []).find(d => d.id === b.dependencia_id);
+      if (!dep) return res.status(400).json({ ok: false, error: 'Dependencia no válida para esta municipalidad.' });
+      depId = dep.id;
+    }
+    const alcRaw = typeof b.alcance === 'string' ? (() => { try { return JSON.parse(b.alcance); } catch { return null; } })() : b.alcance;
+
+    // 1) Cuenta de login (mismo criterio que /api/auth/register, pero rol municipal sin pago individual).
+    const now = new Date().toISOString();
+    const hash = await hashPasswordBcrypt(password);
+    const nuevo = { id: crypto.randomUUID(), email, password_hash: null, password_hash_v2: hash,
+      name: nombre, plan: 'free', role: 'admin_municipal', status: 'active', created_at: now, updated_at: now };
+    try { await dbAPI.users.insert(nuevo); }
+    catch (e) {
+      if (/UNIQUE|constraint/i.test(String(e?.message || ''))) return res.status(409).json({ ok: false, error: 'Ese correo ya tiene una cuenta.' });
+      throw e;
+    }
+    // 2) Vinculación a la municipalidad del enlace (usuarios_cliente). Si requiere aprobación, nace deshabilitado.
+    try {
+      await plataforma.guardarUsuario(ctx.cliente_id, {
+        email, rol, dependencia_id: depId, habilitado: !ctx.requiere_aprobacion,
+        alcance: alcRaw && typeof alcRaw === 'object' ? alcRaw : undefined,
+      }, `enlace:${ctx.cliente_id}`, false);
+    } catch (e) {
+      // No dejar cuenta huérfana sin vínculo: se informa el error (la cuenta queda creada pero sin acceso municipal).
+      logger.error('registro por enlace: guardarUsuario falló', e);
+      return res.status(500).json({ ok: false, error: 'Cuenta creada pero no se pudo vincular a la municipalidad. Avisá al administrador.', userId: nuevo.id });
+    }
+    // 3) Consumir un uso del enlace.
+    await invitacionesFunc.consumirInvitacion(token, clienteEsperado).catch(() => null);
+
+    const acceso = await plataforma.accesoDe(email).catch(() => null);
+    const tokenJwt = jwt.sign({ userId: nuevo.id, email: nuevo.email }, JWT_SECRET, { expiresIn: JWT_EXPIRES });
+    res.status(201).json({
+      ok: true, token: tokenJwt,
+      user: { id: nuevo.id, email: nuevo.email, name: nuevo.name, role: nuevo.role, status: nuevo.status },
+      acceso: acceso ? { cliente: acceso.cliente, rol: acceso.rol, habilitado: acceso.habilitado,
+        funcionarioHabilitado: acceso.funcionarioHabilitado, dependencia: acceso.dependencia, alcance: acceso.alcance } : null,
+      mensaje: ctx.requiere_aprobacion
+        ? 'Registro recibido y vinculado a ' + ctx.municipio + '. Queda pendiente de habilitación por el administrador.'
+        : 'Funcionario registrado y vinculado a ' + ctx.municipio + '. Ya podés iniciar sesión.',
+    });
+  } catch (e) {
+    logger.error('registro por enlace error', e);
+    res.status(e.status || 500).json({ ok: false, error: e.message || 'Error en el registro' });
+  }
+});
+
+// ─── Base vinculada del lote: terreno + DNIT + observaciones + inspector ──────
+// Unifica el informe del lote (municipal/informe-lote.html) con usuarios y DNIT.
+// Clave: ?dpto=L&dist=7&ref=finca 1344 dist 7 padrón 2115 (también ?ctacte= o ?padron=).
+// Escriben solo funcionarios habilitados del distrito; lectura exige sesión.
+const refDeLote = (req) => {
+  const src = { ...(req.query || {}), ...(req.body || {}) };
+  let ref = src.ref || '';
+  if (!ref && src.ctacte) ref = src.ctacte;
+  if (!ref && src.padron) ref = `padrón ${src.padron}`;
+  if (!ref && src.finca) ref = `finca ${src.finca}`;
+  if (!ref && src.zona != null) ref = `${src.zona}-${src.manzana ?? ''}-${src.lote ?? ''}`;
+  return { dpto: String(src.dpto || '').toUpperCase(), dist: src.dist, ref: String(ref), ctacte: src.ctacte || null, padron: src.padron || null, finca: src.finca || null };
+};
+const guardLote = async (req, res, next) => {
+  try {
+    const a = await plataforma.accesoDe(req.user?.email);
+    if (!a.cliente || a.funcionarioHabilitado === false || a.habilitado === false) return res.status(403).json({ ok: false, error: 'Funciónarios: requiere sesión habilitada de una municipalidad' });
+    if (a.rol === 'consulta' && req.method !== 'GET') return res.status(403).json({ ok: false, error: 'Su usuario es de solo consulta' });
+    const { dpto, dist } = refDeLote(req);
+    if (a.cliente.cod_dpto && dpto && (a.cliente.cod_dpto !== dpto || Number(a.cliente.cod_distrito) !== Number(dist))) return res.status(403).json({ ok: false, error: 'Solo puede trabajar sobre el distrito de su municipio' });
+    req.accesoLote = a; req.clienteIdLote = a.cliente.id; next();
+  } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
+};
+const resolverUserId = async (email) => {
+  try { const u = await dbAPI.users.findByEmail(String(email || '').toLowerCase()); return u && u.id ? u.id : null; } catch { return null; }
+};
+const notifDeps = () => ({ crearNotif: (n) => dbAPI.notifications.crear(n), resolverUsuario: resolverUserId });
+// GET /api/v3/lotes?dpto=L&dist=7[&q=] — ficha del terreno + observaciones + notificaciones.
+app.get('/api/v3/lotes', authMiddleware, guardLote, async (req, res) => {
+  try {
+    const { dpto, dist, ref } = refDeLote(req);
+    if (!ref) return res.json({ lotes: await lotesVinculados.listarLotes({ dpto, dist, q: req.query.q, limite: req.query.limite }) });
+    const detalle = await lotesVinculados.listarObservaciones(dpto, dist, ref, req.query.limite || 100);
+    res.json(detalle);
+  } catch (e) { res.status(e.status || 500).json({ ok: false, error: e.message }); }
+});
+// POST /api/v3/lotes/observaciones — guarda observación vinculada (y asegura el lote).
+// Acepta además la ficha completa: dnit_payload (todas las cuentas crudas), snc_props completo,
+// geometria completa y procesados (diferencias/verificaciones/POUT/construcciones). Nada se pierde:
+// todo queda en lotes + lote_cuentas_dnit + lote_snapshots.
+app.post('/api/v3/lotes/observaciones', authMiddleware, guardLote, async (req, res) => {
+  try {
+    const { dpto, dist, ref } = refDeLote(req);
+    const b = req.body || {};
+    const out = await lotesVinculados.agregarObservacion({
+      dpto, dist, ref, tipo: b.tipo, texto: b.texto, autor_email: req.user?.email, autor_nombre: b.autor_nombre || null,
+      patente_nro: b.patente_nro, patente_estado: b.patente_estado, actividad: b.actividad, lat: b.lat, lng: b.lng,
+      fuente: 'informe-lote',
+      snaps: { ctacte: b.ctacte, padron: b.padron, finca: b.finca, objectid: b.objectid, zona: b.zona, manzana: b.manzana, lote: b.lote,
+        barrio: b.barrio, avenida: b.avenida, sentido: b.sentido, departamento: b.departamento, distrito: b.distrito,
+        ccatastral: b.ccatastral, clave_snc: b.clave_snc, matricula: b.matricula,
+        superficie_snc: b.superficie_snc, superficie_dnit: b.superficie_dnit,
+        perimetro: b.perimetro, centro_e: b.centro_e, centro_n: b.centro_n, centro_lat: b.centro_lat, centro_lng: b.centro_lng,
+        lado_max: b.lado_max, n_lados: b.n_lados, lados: b.lados, geometria: b.geometria, urbano: b.urbano,
+        dnit_payload: b.dnit_payload || b.dnit || null, dnit_cuentas: b.dnit_cuentas || null,
+        dnit_resumen_json: b.dnit_resumen_json || null, snc_props: b.snc_props || b.snc_props_json || null,
+        procesados: b.procesados || b.procesados_json || null,
+        _origen: 'informe-lote:observacion' } });
+    // Inspector indicado: notifica en bandeja + deja tarea de inspección en gestión municipal.
+    const inspector = b.inspector_email || b.inspector || null;
+    let notificacion = null;
+    if (inspector) {
+      notificacion = await lotesVinculados.notificarInspector({
+        dpto, dist, ref, inspector_email: inspector, obs_id: out.observacion.id, tipo: b.tipo_notif || 'inspeccion',
+        titulo: b.titulo_notif || `Inspección · ${out.lote.ref_original || out.lote.ref_normalizada}`,
+        mensaje: b.mensaje_notif || b.texto, creado_por: req.user?.email }, notifDeps()).catch(() => null);
+      try {
+        await gestion.asignarInspeccion({ dpto, dist, ctacte: b.ctacte || out.lote.ctacte || null,
+          motivo: (b.titulo_notif || 'Observación de informe de lote').slice(0, 200), inspector }, req.user?.email);
+      } catch {}
+    }
+    res.status(201).json({ ok: true, lote: out.lote, observacion: out.observacion, notificacion });
+  } catch (e) { res.status(e.status || 500).json({ ok: false, error: e.message }); }
+});
+// POST /api/v3/lotes/notificar — notificación independiente al inspector.
+app.post('/api/v3/lotes/notificar', authMiddleware, guardLote, async (req, res) => {
+  try {
+    const { dpto, dist, ref } = refDeLote(req);
+    const b = req.body || {};
+    const n = await lotesVinculados.notificarInspector({
+      dpto, dist, ref, inspector_email: b.inspector_email || b.inspector, obs_id: b.obs_id || null,
+      tipo: b.tipo || 'inspeccion', titulo: b.titulo, mensaje: b.mensaje, creado_por: req.user?.email }, notifDeps());
+    res.status(201).json({ ok: true, notificacion: n });
+  } catch (e) { res.status(e.status || 500).json({ ok: false, error: e.message }); }
+});
+// GET /api/v3/lotes/mis-notificaciones — bandeja del inspector autenticado.
+app.get('/api/v3/lotes/mis-notificaciones', authMiddleware, async (req, res) => {
+  try {
+    const lista = await lotesVinculados.listarNotificacionesInspector(req.user?.email, req.query.limite || 50);
+    res.json({ notificaciones: lista });
+  } catch (e) { res.status(e.status || 500).json({ ok: false, error: e.message }); }
+});
+// POST /api/v3/lotes/ficha — guarda la ficha COMPLETA sin observación (DNIT crudo + SNC completo +
+// geometría + procesados). Idempotente: actualiza la ficha y deja snapshot en el historial.
+app.post('/api/v3/lotes/ficha', authMiddleware, guardLote, async (req, res) => {
+  try {
+    const b = req.body || {};
+    const { dpto, dist, ref } = refDeLote(req);
+    const lote = await lotesVinculados.asegurarLote({
+      dpto, dist, ref, actividad: b.actividad, ctacte: b.ctacte, padron: b.padron, finca: b.finca, objectid: b.objectid,
+      zona: b.zona, manzana: b.manzana, lote: b.lote, barrio: b.barrio, avenida: b.avenida, sentido: b.sentido,
+      departamento: b.departamento, distrito: b.distrito, ccatastral: b.ccatastral, clave_snc: b.clave_snc, matricula: b.matricula,
+      superficie_snc: b.superficie_snc, superficie_dnit: b.superficie_dnit, perimetro: b.perimetro,
+      centro_e: b.centro_e, centro_n: b.centro_n, centro_lat: b.centro_lat, centro_lng: b.centro_lng,
+      lado_max: b.lado_max, n_lados: b.n_lados, lados: b.lados, geometria: b.geometria, urbano: b.urbano,
+      dnit_payload: b.dnit_payload || b.dnit || null, dnit_cuentas: b.dnit_cuentas || null,
+      dnit_resumen_json: b.dnit_resumen_json || null, snc_props: b.snc_props || b.snc_props_json || null,
+      procesados: b.procesados || b.procesados_json || null, _origen: 'informe-lote:ficha' }, req.user?.email);
+    res.status(201).json({ ok: true, lote });
+  } catch (e) { res.status(e.status || 500).json({ ok: false, error: e.message }); }
+});
+// GET /api/v3/lotes/snapshots?dpto=L&dist=7&ref=... — historial completo (crudo inmutable).
+app.get('/api/v3/lotes/snapshots', authMiddleware, guardLote, async (req, res) => {
+  try {
+    const { dpto, dist, ref } = refDeLote(req);
+    res.json(await lotesVinculados.listarSnapshots(dpto, dist, ref, req.query.limite || 50));
+  } catch (e) { res.status(e.status || 500).json({ ok: false, error: e.message }); }
+});
+
 // ─── Gestión municipal: locales y patentes, inspecciones, liquidaciones, planificación (POUT) ─────
 // Lectura y escritura de datos internos con sesión; si el usuario pertenece a un cliente, solo su distrito.
 const enSuDistrito = async (req, res, next) => {
@@ -2103,6 +2757,7 @@ app.post('/api/v3/ciudadano/vincular', (req, res) => resp(res, ciudadano.vincula
 app.post('/api/v3/ciudadano/verificar', (req, res) => resp(res, ciudadano.verificar(req.body?.id, req.body?.codigo)));
 app.post('/api/v3/ciudadano/baja', (req, res) => resp(res, ciudadano.baja(req.body?.id)));
 app.get('/municipal/gestion.html', (req, res) => res.sendFile(join(__dirname, 'municipal', 'gestion.html')));
+app.get('/municipal/inconsistencias.html', (req, res) => res.sendFile(join(__dirname, 'municipal', 'inconsistencias.html')));
 
 app.get('/api/v3/parcelario/limite', (req, res) => responderLocal(res, () => parcelario.limiteDistrito(req.query)));
 app.get('/api/v3/parcelario/distrito', (req, res) => responderLocal(res, () => parcelario.parcelasDeDistrito(req.query)));
@@ -2149,27 +2804,271 @@ app.get('/api/v3/dnit/cuenta', (req, res) => responderOficial(res, dnit.consulta
 app.get('/api/v3/dnit/estado', (req, res) => responderOficial(res, dnit.estadoActualizacion({ departamento: req.query.departamento })));
 app.get('/api/v3/dnit/resumen', (req, res) => responderOficial(res, dnit.resumen()));
 
-// --- GESTIÓN MUNICIPAL / CATASTRO DISTRITAL / POUT / INSPECTORES Y PATENTES COMERCIALES (Ley 3966) ---
-app.get('/api/v3/municipal/patentes', (req, res) => {
+// ─── Cartera de cuentas corrientes catastrales con mora (DATOS FICTICIOS) ────
+// La liquidación de la DNIT no trae propietario ni estado de pago, así que el estado de cuenta se
+// simula (scripts/morosidad-ficticia.mjs) para poder diseñar el circuito de cobro. Toda respuesta
+// sale con ficticio: true y con el aviso, para que ninguna pantalla la muestre como deuda real.
+// La escala y el marco legal son públicos: son la ordenanza, no datos de nadie. El resto pide sesión
+// porque lleva nombre y documento del contribuyente, aunque sean inventados.
+app.get('/api/v3/morosidad/escala', (req, res) => responderLocal(res, () => morosidad.escala()));
+app.get('/api/v3/morosidad/resumen', authMiddleware, (req, res) => responderLocal(res, () => morosidad.resumen({ ...req.query, ...ambitoFiscalizacion(req) })));
+app.get('/api/v3/morosidad/cartera', authMiddleware, (req, res) => responderLocal(res, () => morosidad.cartera({ ...req.query, ...ambitoFiscalizacion(req) })));
+app.get('/api/v3/morosidad/parcela', authMiddleware, (req, res) => responderLocal(res, () => morosidad.porParcela({ ...req.query, ...ambitoFiscalizacion(req) })));
+app.get('/api/v3/morosidad/geojson', authMiddleware, (req, res) => responderLocal(res, () => morosidad.geojson({ ...req.query, ...ambitoFiscalizacion(req) })));
+
+// ─── Identidad: titular de un RUC o cédula ───────────────────────────────────
+// Contra el índice local armado desde el listado de la DNIT. Sirve para que el
+// alta de un cliente muestre de quién es el RUC antes de grabarlo, en vez de
+// aceptar un número tipeado sin verificar.
+app.get('/api/v3/identidad/ruc', authMiddleware, async (req, res) => {
   try {
-    const locales = patentesMunicipal.listarLocales(req.query);
-    const resumen = patentesMunicipal.obtenerResumenDistrito(req.query.dpto || 'D', req.query.dist || '12');
-    res.json({ ok: true, locales, resumen });
+    const resultado = await identidad.porRuc(req.query.ruc ?? req.query.cedula);
+    if (!resultado) return res.status(404).json({ ok: false, error: 'No figura en el listado de la DNIT' });
+    res.json({ ok: true, ...resultado });
+  } catch (e) {
+    if (e.code === 'SIN_INDICE') return res.status(503).json({ ok: false, error: e.message });
+    if (e.code === 'ENTRADA_INVALIDA') return res.status(400).json({ ok: false, error: e.message });
+    logger.error('consulta de identidad', e);
+    res.status(500).json({ ok: false, error: 'No se pudo consultar el RUC' });
+  }
+});
+
+// --- GESTIÓN MUNICIPAL / CATASTRO DISTRITAL / POUT / INSPECTORES Y PATENTES COMERCIALES (Ley 3966) ---
+// Ámbito territorial de la fiscalización. Antes el panel mandaba dpto y dist
+// escritos a mano en el cliente, así que cualquiera podía pedir el padrón de
+// otro municipio cambiando la URL. Ahora manda el servidor, a partir de la
+// sesión; la query solo se respeta para roles que administran la plataforma.
+const DISTRITO_POR_DEFECTO = { dpto: 'D', dist: '12' };
+
+function ambitoFiscalizacion(req) {
+  const rol = String(req.user?.role || '').toLowerCase();
+  const esPlataforma = rol === 'admin' || rol === 'superadmin';
+  if (esPlataforma && req.query?.dpto && req.query?.dist) {
+    return { dpto: String(req.query.dpto), dist: String(req.query.dist) };
+  }
+  const dpto = req.user?.dpto || DISTRITO_POR_DEFECTO.dpto;
+  const dist = req.user?.dist || DISTRITO_POR_DEFECTO.dist;
+  return { dpto: String(dpto), dist: String(dist) };
+}
+
+// Encuadre territorial por distrito, para que el mapa de cada funcionario abra
+// sobre SU municipio y no sobre una coordenada fija. Las cajas se calculan una
+// sola vez al primer pedido: el GeoJSON de distritos pesa decenas de MB y no
+// puede viajar al navegador ni leerse en cada request.
+let cajasDistritos = null;
+
+function cargarCajasDistritos() {
+  if (cajasDistritos) return cajasDistritos;
+  cajasDistritos = new Map();
+  const ruta = join(__dirname, 'data', 'DISTRITOS_PY_CNPV2022.geojson');
+  if (!existsSync(ruta)) return cajasDistritos;
+
+  const fc = JSON.parse(readFileSync(ruta, 'utf8'));
+  for (const f of fc.features || []) {
+    const p = f.properties || {};
+    let minx = 180, miny = 90, maxx = -180, maxy = -90;
+    const recorrer = c => {
+      if (typeof c[0] === 'number') {
+        minx = Math.min(minx, c[0]); maxx = Math.max(maxx, c[0]);
+        miny = Math.min(miny, c[1]); maxy = Math.max(maxy, c[1]);
+      } else c.forEach(recorrer);
+    };
+    recorrer(f.geometry.coordinates);
+    const entrada = {
+      nombre: p.DIST_DESC_,
+      departamento: p.DPTO_DESC,
+      dpto: p.DPTO,
+      distrito: p.DISTRITO,
+      bbox: [miny, minx, maxy, maxx],
+      centro: [(miny + maxy) / 2, (minx + maxx) / 2]
+    };
+    cajasDistritos.set(normalizarNombreDistrito(p.DIST_DESC_), entrada);
+    cajasDistritos.set(`${p.DPTO}-${p.DISTRITO}`, entrada);
+  }
+  return cajasDistritos;
+}
+
+// El cliente manda el nombre de la municipalidad tal como está cargado en la
+// plataforma ("Municipalidad de Piribebuy", "MUNICIPALIDAD DE PIRIBEBUY.") y
+// acá se reduce al nombre del distrito, que es como figura en la capa CNPV.
+// Los códigos cod_dpto/cod_distrito de la plataforma son internos y no
+// coinciden con los del CNPV, así que el nombre es la única llave confiable.
+function normalizarNombreDistrito(v) {
+  return String(v ?? '')
+    .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .trim().toLowerCase()
+    .replace(/^(municipalidad|municipio|intendencia)\s+(de|del)\s+/, '')
+    .replace(/[.\s]+$/, '')
+    .replace(/\s+/g, ' ');
+}
+
+app.get('/api/v3/territorio/distrito', authMiddleware, (req, res) => {
+  try {
+    const cajas = cargarCajasDistritos();
+    if (!cajas.size) return res.status(503).json({ ok: false, error: 'Capa de distritos no disponible en el servidor.' });
+    const { nombre, dpto, dist } = req.query;
+    const clave = nombre ? normalizarNombreDistrito(nombre) : `${dpto}-${dist}`;
+    const encontrado = cajas.get(clave);
+    if (!encontrado) return res.status(404).json({ ok: false, error: 'Distrito no encontrado' });
+    res.json({ ok: true, distrito: encontrado });
   } catch (e) {
     res.status(500).json({ ok: false, error: e.message });
   }
 });
 
-app.get('/api/v3/municipal/patentes/resumen', (req, res) => {
+// Lista de inspectores para repartir trabajo. Devuelve a cada uno con su zona
+// y con cuántos locales tiene asignados hoy, ordenados de menos a más carga:
+// quien distribuye elige de arriba y el reparto se empareja solo.
+//
+// Se juntan dos fuentes porque ninguna alcanza sola: la plataforma sabe quién
+// es funcionario de la municipalidad y qué sector tiene, pero el padrón de
+// patentes guarda el inspector como texto ("Juan Coronel (Insp. 01)"), que es
+// el nombre con el que ya están cargadas las asignaciones existentes.
+// "ana.benitez@..." sin nombre cargado se muestra como "Ana Benitez": el que
+// reparte el trabajo lee nombres, no casillas de correo.
+function nombreDesdeEmail(correo) {
+  return String(correo || '').split('@')[0].replace(/[._-]+/g, ' ').trim()
+    .replace(/(^|\s)\p{Ll}/gu, c => c.toUpperCase());
+}
+
+app.get('/api/v3/municipal/inspectores', authMiddleware, async (req, res) => {
   try {
-    const resumen = patentesMunicipal.obtenerResumenDistrito(req.query.dpto || 'D', req.query.dist || '12');
+    const ambito = ambitoFiscalizacion(req);
+    const carga = patentesMunicipal.cargaPorInspector(ambito);
+    const inspectores = new Map();
+
+    const anotar = (nombre, extra = {}) => {
+      const clave = String(nombre || '').trim();
+      if (!clave) return;
+      const previo = inspectores.get(clave) || { nombre: clave, zona: null, dependencia: null, email: null };
+      inspectores.set(clave, { ...previo, ...extra, nombre: clave, asignaciones: carga.get(clave) || 0 });
+    };
+
+    // Funcionarios de la municipalidad del usuario, con su sector asignado.
+    try {
+      const acceso = await plataforma.accesoDe(req.user?.email);
+      if (acceso?.cliente?.id) {
+        const ficha = await plataforma.cliente(acceso.cliente.id);
+        for (const u of ficha.usuarios || []) {
+          // Sólo los técnicos salen a terreno. El admin del cliente es quien
+          // reparte, y 'consulta' no inspecciona nada.
+          if (!u.habilitado || u.rol !== 'tecnico') continue;
+          const cuenta = await dbAPI.users.findByEmail(u.email).catch(() => null);
+          const alc = u.alcance || {};
+          const partes = [];
+          if (alc.manzanas?.length) partes.push(`Manzanas ${alc.manzanas.join(', ')}`);
+          if (alc.barrios?.length) partes.push(alc.barrios.join(', '));
+          if (alc.avenidas?.length) partes.push(alc.avenidas.map(v => v.nombre).join(', '));
+          anotar(cuenta?.name || nombreDesdeEmail(u.email), {
+            email: u.email,
+            dependencia: u.dependencia_nombre || null,
+            zona: partes.join(' · ') || 'Todo el distrito'
+          });
+        }
+      }
+    } catch { /* sin plataforma, queda sólo lo que diga el padrón */ }
+
+    // Inspectores que ya figuran en el padrón aunque no tengan cuenta todavía.
+    for (const nombre of carga.keys()) anotar(nombre);
+
+    const lista = [...inspectores.values()].sort((a, b) =>
+      a.asignaciones - b.asignaciones || a.nombre.localeCompare(b.nombre, 'es'));
+    res.json({ ok: true, ambito, total: lista.length, inspectores: lista });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: e.message });
+  }
+});
+
+app.post('/api/v3/municipal/patentes/:id/asignar-inspector', authMiddleware, (req, res) => {
+  try {
+    const r = patentesMunicipal.asignarInspector({ local_id: req.params.id, inspector: req.body?.inspector || '' });
+    res.status(r.ok ? 200 : 404).json(r);
+  } catch (e) {
+    res.status(500).json({ ok: false, error: e.message });
+  }
+});
+
+// Negocios del mapa (OSM) que todavía no están vinculados a ningún local
+// fiscalizado. Es la misma fuente que usa uso-inspector.
+app.get('/api/v3/municipal/patentes/candidatos-osm', authMiddleware, (req, res) => {
+  try {
+    const ruta = join(__dirname, 'data', 'comercios_osm', 'comercios_osm.geojson');
+    if (!existsSync(ruta)) {
+      return res.json({ ok: true, candidatos: [], total: 0, aviso: 'Sin comercios OSM descargados. Ejecute scripts/descargar_comercios_osm.mjs --distrito=<NOMBRE>.' });
+    }
+    const fc = JSON.parse(readFileSync(ruta, 'utf8'));
+    const ambito = ambitoFiscalizacion(req);
+    const yaVinculados = new Set(patentesMunicipal.idsOsmVinculados(ambito));
+    const q = String(req.query.q || '').trim().toLowerCase();
+    const limite = Math.min(Number(req.query.limit) || 100, 500);
+
+    const candidatos = (fc.features || [])
+      .map(f => f.properties || {})
+      .filter(p => p.id_osm && !yaVinculados.has(p.id_osm))
+      .filter(p => !q || `${p.nombre || ''} ${p.rubro_desc || ''} ${p.addr_street || ''}`.toLowerCase().includes(q))
+      .slice(0, limite)
+      .map(p => ({
+        id_osm: p.id_osm,
+        nombre: p.nombre || '',
+        rubro_clave: p.rubro_clave || '',
+        rubro_tipo: p.rubro_tipo || '',
+        rubro_desc: p.rubro_desc || '',
+        direccion: [p.addr_street, p.addr_housenumber].filter(Boolean).join(' '),
+        oportunidad_patente: p.oportunidad_patente || ''
+      }));
+
+    res.json({ ok: true, candidatos, total: candidatos.length, ambito: fc.meta?.ambito || null });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: e.message });
+  }
+});
+
+app.post('/api/v3/municipal/patentes/:id/vincular-osm', authMiddleware, (req, res) => {
+  try {
+    const local = patentesMunicipal.vincularReferenciaOsm({
+      local_id: req.params.id,
+      id_osm: req.body?.id_osm,
+      nombre: req.body?.nombre,
+      rubro_clave: req.body?.rubro_clave,
+      rubro_tipo: req.body?.rubro_tipo,
+      inspector: req.user?.name || req.user?.email || ''
+    });
+    res.json({ ok: true, local });
+  } catch (e) {
+    res.status(400).json({ ok: false, error: e.message });
+  }
+});
+
+app.delete('/api/v3/municipal/patentes/:id/vincular-osm', authMiddleware, (req, res) => {
+  try {
+    res.json({ ok: true, local: patentesMunicipal.desvincularReferenciaOsm(req.params.id) });
+  } catch (e) {
+    res.status(400).json({ ok: false, error: e.message });
+  }
+});
+
+app.get('/api/v3/municipal/patentes', authMiddleware, (req, res) => {
+  try {
+    const ambito = ambitoFiscalizacion(req);
+    const locales = patentesMunicipal.listarLocales({ ...req.query, ...ambito });
+    const resumen = patentesMunicipal.obtenerResumenDistrito(ambito.dpto, ambito.dist);
+    res.json({ ok: true, locales, resumen, ambito });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: e.message });
+  }
+});
+
+app.get('/api/v3/municipal/patentes/resumen', authMiddleware, (req, res) => {
+  try {
+    const ambito = ambitoFiscalizacion(req);
+    const resumen = patentesMunicipal.obtenerResumenDistrito(ambito.dpto, ambito.dist);
     res.json({ ok: true, resumen });
   } catch (e) {
     res.status(500).json({ ok: false, error: e.message });
   }
 });
 
-app.get('/api/v3/municipal/patentes/:id', (req, res) => {
+app.get('/api/v3/municipal/patentes/:id', authMiddleware, (req, res) => {
   try {
     const local = patentesMunicipal.obtenerLocalPorId(req.params.id);
     if (!local) return res.status(404).json({ ok: false, error: 'Local comercial no encontrado' });
@@ -2463,7 +3362,7 @@ app.get('/api/spatial-identify', async (req, res) => {
     const args = ['--lat', String(parsedLat), '--lng', String(parsedLng)];
     if (noGeom === 'true' || noGeom === '1') args.push('--no-geom');
 
-    const { stdout } = await execFileAsync('python', [scriptPath, ...args], { timeout: 10000 });
+    const { stdout } = await execFileAsync('python', [scriptPath, ...args], { timeout: 45000 });
     const data = JSON.parse(stdout);
 
     if (spatialIdentifyCache.size > 500) spatialIdentifyCache.clear();
@@ -2473,6 +3372,137 @@ app.get('/api/spatial-identify', async (req, res) => {
   } catch (error) {
     logger.error('Error en /api/spatial-identify:', error.message);
     res.status(500).json({ ok: false, error: error.message });
+  }
+});
+
+// ── PM-16: ENDPOINTS INGESTA RASTER ───────────────────────────────────────────
+// Pipeline: POST /api/v3/rasters (crear) → POST /api/v3/rasters/{id}/upload (subir)
+//           → GET /api/v3/rasters/{id} (estado) → GET /api/v3/rasters (catálogo)
+//           → GET /api/v3/rasters/{id}/metadata (metadatos) → POST /api/v3/rasters/{id}/publish (publicar)
+//           → DELETE /api/v3/rasters/{id} (eliminar)
+
+app.post('/api/v3/rasters', async (req, res) => {
+  try {
+    const { name, category, source, municipality, department, acquisition_date, epsg, storage_path } = req.body || {};
+    if (!name || !category) return res.status(400).json({ error: 'Faltan nombre o category' });
+    const raster = await createRasterEntry({ name, category, source, municipality, department, acquisition_date, epsg, storage_path });
+    res.status(201).json({ id: raster.id, status: 'uploaded', message: 'Raster registrado en catálogo' });
+  } catch (e) {
+    logger.error('create raster error', e);
+    res.status(500).json({ error: 'Error registrando raster', detail: e.message });
+  }
+});
+
+app.post('/api/v3/rasters/:id/upload', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { file, meta } = req.body || {};
+    const raster = await dbAPI.rasterDataset.findById(id);
+    if (!raster) return res.status(404).json({ error: 'Raster no encontrado' });
+
+    // 1. Validación del archivo (gdalinfo si está disponible)
+    const validation = file ? await validateRaster(file.path, file.originalname) : null;
+
+    // 2. Conversión a COG (si GDAL está disponible)
+    let cogPath = null;
+    if (validation && validation.valid && file) {
+      const cogPath = join(__dirname, 'data', 'rasters', `${id}_cog.tif`);
+      const result = await convertToCOG(file.path, cogPath, { compression: 'DEFLATE' });
+      if (!result.success) {
+        logger.warn(`COG conversion failed for ${id}: ${result.error}`);
+      } else {
+        cogPath = cogPath;
+      }
+    }
+
+    // 3. Guardar metadatos
+    await dbAPI.rasterDataset.updateStatus(id, 'uploaded');
+    if (meta) {
+      await dbAPI.rasterDataset.updateTiling(id, meta.tile_url || null, cogPath || null);
+    }
+
+    res.json({
+      id,
+      status: 'uploaded',
+      message: 'Raster recibido y registrado',
+      validation: validation || null,
+      cog_path: cogPath || null
+    });
+  } catch (e) {
+    logger.error('upload raster error', e);
+    res.status(500).json({ error: 'Error subiendo raster', detail: e.message });
+  }
+});
+
+app.get('/api/v3/rasters/:id', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const raster = await dbAPI.rasterDataset.findById(id);
+    if (!raster) return res.status(404).json({ error: 'Raster no encontrado' });
+    res.json(raster);
+  } catch (e) {
+    logger.error('get raster error', e);
+    res.status(500).json({ error: 'Error obteniendo raster', detail: e.message });
+  }
+});
+
+app.get('/api/v3/rasters', async (req, res) => {
+  try {
+    const { status, category, department } = req.query;
+    let rows = await dbAPI.rasterDataset.listAll();
+    if (status) rows = rows.filter(r => r.status === status);
+    if (category) rows = rows.filter(r => r.category === category);
+    if (department) rows = rows.filter(r => r.department === department);
+    res.json({ items: rows });
+  } catch (e) {
+    logger.error('list rasters error', e);
+    res.status(500).json({ error: 'Error listando rasters', detail: e.message });
+  }
+});
+
+app.get('/api/v3/rasters/:id/metadata', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const meta = await getRasterMetadata(id);
+    if (!meta) return res.status(404).json({ error: 'Raster no encontrado' });
+    res.json(meta);
+  } catch (e) {
+    logger.error('metadata raster error', e);
+    res.status(500).json({ error: 'Error obteniendo metadatos', detail: e.message });
+  }
+});
+
+app.post('/api/v3/rasters/:id/publish', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const result = await publishRaster(id);
+    if (result.error) return res.status(404).json({ error: result.error });
+    res.json({ id, ...result });
+  } catch (e) {
+    logger.error('publish raster error', e);
+    res.status(500).json({ error: 'Error publicando raster', detail: e.message });
+  }
+});
+
+app.delete('/api/v3/rasters/:id', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const result = await deleteRasterEntry(id);
+    if (result.error) return res.status(404).json({ error: result.error });
+    res.json({ ok: true, id, deleted: result.deleted });
+  } catch (e) {
+    logger.error('delete raster error', e);
+    res.status(500).json({ error: 'Error eliminando raster', detail: e.message });
+  }
+});
+
+app.get('/api/v3/rasters/health', async (req, res) => {
+  try {
+    const { dbAPI } = await import('./db.cjs');
+    const status = await dbAPI.rasterDataset.listAll();
+    res.json({ status: 'ok', rasters: status.length, source: 'sqlite' });
+  } catch (e) {
+    res.status(500).json({ status: 'error', error: e.message });
   }
 });
 
@@ -2747,6 +3777,7 @@ app.post('/api/payments/confirm', authMiddleware, adminMiddleware, async (req, r
     const { paymentId } = req.body || {};
     const payment = await dbAPI.payments.findById(paymentId);
     if (!payment) return res.status(404).json({ error: 'Pago no encontrado' });
+    if (payment.provider === 'redticket') return res.status(409).json({ error: 'Los pagos Red Ticket solo se activan al conciliarlos con el proveedor o mediante el simulador local autorizado.' });
     await activatePayment(payment);
     res.json({ ok: true, plan: payment.plan_id });
   } catch (e) {
@@ -2845,16 +3876,8 @@ app.post('/api/payments/redticket/webhook', express.raw({ type: 'application/jso
   }
 });
 
-app.post('/api/payments/redticket/simulate-pay/:id', authMiddleware, adminMiddleware, async (req, res) => {
-  try {
-    const payment = await dbAPI.payments.findById(req.params.id);
-    if (!payment) return res.status(404).json({ error: 'Pago no encontrado' });
-    await activatePayment(payment);
-    res.redirect(`/api/payments/redticket/success/${payment.id}`);
-  } catch (e) {
-    logger.error('redticket simulate pay', e);
-    res.status(500).json({ error: 'Error simulando pago' });
-  }
+app.post('/api/payments/redticket/simulate-pay/:id', authMiddleware, adminMiddleware, (_req, res) => {
+  return res.status(410).json({ error: 'Ruta heredada desactivada. La simulación local requiere SNC_REDTICKET_SIMULATOR=true y usa /api/admin/redticket/simulate-approval/:id.' });
 });
 
 app.get('/api/usage', authMiddleware, async (req, res) => {
@@ -2888,7 +3911,8 @@ app.post('/api/usage/increment', authMiddleware, async (req, res) => {
     const today = getTodayKey();
     const key = `exports:${req.user.userId}:${today}`;
     const current = Number(await dbAPI.usage.get(key)) || 0;
-    if (!canExport(user?.plan || 'free', current)) {
+    const esAdminSinLimite = user?.role === 'admin' || user?.role === 'superadmin';
+    if (!esAdminSinLimite && !canExport(user?.plan || 'free', current)) {
       return res.status(403).json({ error: 'Límite de exportaciones diarias alcanzado para tu plan', code: 'EXPORT_LIMIT' });
     }
     await dbAPI.usage.increment(key);
@@ -3177,6 +4201,137 @@ app.post('/api/validation/completa', authMiddleware, async (req, res) => {
   }
 });
 
+// Endpoint Grok / Groq AI integration
+// Prompts base por contexto de pantalla. Cada panel puede describir su rol,
+// sus datos y el tono; el servidor completa el system prompt con lo que el
+// panel envíe en `datos`.
+const PROMPTS_POR_CONTEXTO = {
+    'catastro-pro': {
+        rol: 'asistente del Catastro Pro de SNC v3',
+        foco: 'validación catastral, geometría de parcelas, cuadro de datos técnicos, linderos, superficies y normativa SNC 551/2023.',
+        datos: 'Datos del expediente o parcela cargada (padrón, superficie, vértices, validaciones).'
+    },
+    'panel-clima': {
+        rol: 'asistente del Panel MHC-PY de Cambio Climático',
+        foco: 'riesgo de inundación, hidrografía, precipitación, escorrentía, focos de calor y escenarios climáticos.',
+        datos: 'Indicadores climáticos y territoriales del panel (IRI, cuenca, cota, precipitación, focos).'
+    },
+    'visor-3d': {
+        rol: 'asistente del Visor 3D Territorial',
+        foco: 'relieve, simulación hidrológica, medición de terreno, perfiles, vértices y visualización de capas.',
+        datos: 'Estado del visor (departamento, distrito, cota, capas activas, medición en curso).'
+    },
+    'herramientas': {
+        rol: 'asistente del módulo de herramientas',
+        foco: 'cómputos métricos, conversión de formatos y preparación de entregables.',
+        datos: 'Parámetros y resultados de la herramienta en uso.'
+    },
+    'lumen': {
+        rol: 'asistente del módulo Lumen',
+        foco: 'gestión documental y expedientes.',
+        datos: 'Datos del expediente o documento en curso.'
+    }
+};
+
+const PROMPT_GENERAL = {
+    rol: 'asistente de SNC v3',
+    foco: 'catastro, geografía, hidrografía, clima y normativa de Paraguay.',
+    datos: 'El contexto territorial disponible.'
+};
+
+function promptSistema(contexto = 'general') {
+    const cfg = PROMPTS_POR_CONTEXTO[contexto] || PROMPT_GENERAL;
+    return `Eres ${cfg.rol}. Tu especialidad es ${cfg.foco}
+
+Objetivo: responder lo que el usuario pida desde el panel donde está abierto, mostrando los datos que ese panel ya tiene visibles. No hace falta que el usuario vuelva a escribir lo que ya está en pantalla.
+
+Datos disponibles en este panel (${cfg.datos}):
+- Si el panel envía \`datos\` o \`contexto\`, úsalos como fuente de verdad.
+- Si el contexto incluye \`dptoCd\` y \`distrito\`, responde con esos datos.
+- Si el contexto es genérico (dptoCd = "ALL" o vacío, o falta distrito) y la pregunta depende del lugar, pide que elijan departamento y distrito; no inventes el dato.
+
+Reglas:
+- Nunca inventes datos catastrales, municipales o geográficos que no estén en el contexto.
+- Si el usuario pregunta por un lugar no identificado, di que no tienes ese dato.
+- Estructura la respuesta con títulos limpios, listas con viñetas y datos precisos.
+- Responde en español, conciso, sin cortar frases.`;
+}
+
+function validarCoherencia({ datos }) {
+    const errores = [];
+    const dptoCd = datos?.dptoCd;
+    if (!dptoCd) return errores;
+    const dep = DEPARTAMENTOS_PY_DATA[dptoCd];
+    if (!dep) {
+        errores.push(`Departamento desconocido: ${dptoCd}`);
+        return errores;
+    }
+    if (datos.cotaDep != null && dep.cota != null && Number(datos.cotaDep) !== Number(dep.cota)) {
+        errores.push(`Cota de "${dep.nombre}" inconsistente: dataset dice ${dep.cota} m s.n.m., recibido ${datos.cotaDep}.`);
+    }
+    if (datos.cuenca && dep.cuenca && String(datos.cuenca) !== dep.cuenca) {
+        errores.push(`Cuenca "${datos.cuenca}" no coincide con "${dep.nombre}" (${dep.cuenca}).`);
+    }
+    return errores;
+}
+
+app.post('/api/v3/ai/chat', express.json(), async (req, res) => {
+  try {
+    // Acepta el formato del widget global ({mensaje, contexto}) y el histórico ({prompt, context})
+    const mensaje = (req.body?.mensaje ?? req.body?.prompt ?? '').toString().trim();
+    const contexto = (req.body?.contexto ?? req.body?.context ?? 'general').toString();
+    const datos = req.body?.datos || req.body?.contextoDatos || null;
+
+    if (!mensaje) {
+      return res.status(400).json({ error: 'Se requiere una pregunta (mensaje).' });
+    }
+
+    const apiKey = ENV.GROQ_API_KEY || process.env.GROQ_API_KEY;
+    if (!apiKey) {
+      return res.status(400).json({ error: 'Groq API Key no configurada en el servidor.' });
+    }
+
+    // Validación de coherencia territorial (no bloquea, solo registra)
+    const errores = validarCoherencia({ datos });
+    if (errores.length) logger.warn('[IA] Inconsistencia de contexto: ' + errores.join('; '));
+
+    const systemPrompt = promptSistema(contexto);
+    const userMessage = datos
+      ? `Datos del panel actual:\n${JSON.stringify(datos)}\n\nPregunta del usuario: ${mensaje}`
+      : mensaje;
+
+    const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        'Authorization': `Bearer ${apiKey}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        model: ENV.GROQ_MODEL || process.env.GROQ_MODEL || 'qwen/qwen3.8-27b',
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: userMessage }
+        ],
+        temperature: 0.6,
+        max_tokens: Number(ENV.GROQ_MAX_TOKENS || process.env.GROQ_MAX_TOKENS || 1500)
+      })
+    });
+
+    if (!response.ok) {
+      const errText = await response.text();
+      logger.error('[IA] Error de Groq:', response.status, errText.slice(0, 300));
+      return res.status(response.status).json({ error: 'Error de la API de Groq', details: errText.slice(0, 300) });
+    }
+
+    const data = await response.json();
+    const reply = data.choices?.[0]?.message?.content || 'Sin respuesta de la IA.';
+    res.json({ reply, model: ENV.GROQ_MODEL || process.env.GROQ_MODEL || 'qwen/qwen3.8-27b', contexto });
+  } catch (err) {
+    logger.error('[IA] Error interno:', err.message);
+    res.status(500).json({ error: 'Error interno al consultar la IA', details: err.message });
+  }
+});
+
 if (ENV.NODE_ENV === 'production') {
   app.use((req, res, next) => {
     logger.debug(`${new Date().toISOString()} ${req.ip} ${req.method} ${req.originalUrl} ${res.statusCode}`);
@@ -3188,10 +4343,10 @@ if (ENV.NODE_ENV === 'production' && ENV.RED_TICKET_BASE_URL) {
   app.use('/api/payments/redticket', express.static('public/redticket'));
 }
 
+// La raíz pública siempre abre la portada. Catastro se alcanza desde LUMEN y
+// la aplicación verifica sesión y pago antes de inicializar el mapa.
 app.get('/', (req, res) => {
-  const qIdx = req.originalUrl.indexOf('?');
-  const query = qIdx !== -1 ? req.originalUrl.slice(qIdx) : '';
-  res.redirect(302, `/index.html${query}`);
+  res.redirect(302, '/lumen.html');
 });
 
 app.use((req, res, next) => {

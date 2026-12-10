@@ -7,6 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="/vendor/leaflet.css">
+  <link rel="stylesheet" href="/css/morosidad.css">
   <link rel="stylesheet" href="/css/informe-lote.css">
 </head>
 <body>
@@ -57,9 +58,17 @@
         <div class="info-card-grid" id="il-ident"></div>
       </section>
 
+      <!-- Estado de cuenta FICTICIO: la liquidación DNIT no publica estado de pago (morosidadUI.js). -->
+      <section class="section" id="il-seccion-mora" hidden>
+        <div class="section-header"><span class="section-num">1b</span><h2 class="section-title">Cuenta corriente y mora</h2><span class="section-note">Datos ficticios · escala ley 125/91, art. 164</span></div>
+        <div id="il-mora"></div>
+      </section>
+
       <section class="section">
-        <div class="section-header"><span class="section-num">2</span><h2 class="section-title">Superficie y medidas del lote</h2><span class="section-note">Calculado sobre el polígono oficial, en UTM 21S</span></div>
+        <div class="section-header"><span class="section-num">2</span><h2 class="section-title">Superficie y medidas del lote</h2><span class="section-note">Polígono SNC (UTM 21S) vs liquidación DNIT 2026</span></div>
         <div class="kpi-container" id="il-kpis"></div>
+        <div class="superficie-banda" id="il-superficie-banda"></div>
+        <p class="il-observacion" id="il-superficie-observacion"></p>
         <div class="table-wrap"><table class="data-table"><thead><tr><th>Lado</th><th class="col-num">Largo (m)</th><th>Desde vértice (Este, Norte)</th></tr></thead><tbody id="il-lados"></tbody></table></div>
       </section>
 
@@ -71,6 +80,7 @@
       <section class="section">
         <div class="section-header"><span class="section-num">4</span><h2 class="section-title">Construcciones</h2><span class="section-note">Techo y área cubierta: mapa (OpenStreetMap) y relevamientos del visor</span></div>
         <div class="table-wrap"><table class="data-table"><thead><tr><th>Origen</th><th class="col-num">m² techo</th><th class="col-num">Área cubierta (m²)</th><th class="col-num">Pisos</th><th class="col-num">Construido (m²)</th></tr></thead><tbody id="il-construcciones"></tbody></table></div>
+        <div class="il-avisos" id="il-avisos"></div>
         <div class="info-card-grid" id="il-comparacion"></div>
       </section>
 
@@ -89,6 +99,43 @@
         <div class="section-header"><span class="section-num">7</span><h2 class="section-title">Ordenamiento territorial (POUT)</h2><span class="section-note">Plan de Ordenamiento Urbano y Territorial del municipio</span></div>
         <div class="info-card-grid" id="il-pout"></div>
         <p class="il-aviso" id="il-pout-fuente"></p>
+      </section>
+
+      <section class="section" id="il-vinculado-sec">
+        <div class="section-header"><span class="section-num">7</span><h2 class="section-title">Observaciones vinculadas y notificación al inspector</h2><span class="section-note" id="il-vinc-estado">Base de terrenos + DNIT</span></div>
+        <p class="section-note">Lo que escribas queda vinculado a este terreno (dpto/dist + referencia) y a su cuenta DNIT. Si indicás un inspector, le llega una notificación en su bandeja y queda registrada la tarea de inspección. La ficha guarda TODO: cuentas DNIT crudas (todas sus columnas, historial y fuente), props SNC completas, geometría, edificios/relevamientos, POUT, verificaciones y diferencias SNC↔DNIT — datos públicos, nada queda fuera.</p>
+        <form class="il-form" id="il-obs-form" autocomplete="off">
+          <label for="il-obs-tipo">Tipo
+            <select id="il-obs-tipo" name="tipo">
+              <option value="general">General</option>
+              <option value="verificacion">Verificación</option>
+              <option value="patente">Patente comercial</option>
+              <option value="habilitacion">Habilitación</option>
+              <option value="infraccion">Infracción / intimación</option>
+              <option value="construccion">Construcción</option>
+            </select></label>
+          <label for="il-obs-patente">Patente N°
+            <input id="il-obs-patente" name="patente_nro" placeholder="N° de patente (opcional)"></label>
+          <label for="il-obs-patente-estado">Estado patente
+            <select id="il-obs-patente-estado" name="patente_estado">
+              <option value="">—</option>
+              <option value="vigente">Vigente</option>
+              <option value="vencida">Vencida</option>
+              <option value="sin_patente">Sin patente</option>
+              <option value="inhabilitada">Inhabilitada</option>
+            </select></label>
+          <label for="il-obs-inspector">Inspector (email)
+            <input id="il-obs-inspector" name="inspector" type="email" placeholder="inspector@municipio.gov.py (opcional)"></label>
+          <label for="il-obs-texto" class="il-obs-texto">Observación
+            <textarea id="il-obs-texto" name="texto" rows="3" required placeholder="Ej.: Local comercial sin patente visible sobre Av. …; se intima a regularizar…"></textarea></label>
+          <div class="il-form-acciones">
+            <p class="section-note" id="il-obs-msg"></p>
+            <button type="button" class="btn-action" id="il-ficha-guardar">Guardar ficha completa <small>(DNIT + SNC + procesados)</small></button>
+            <button type="submit" class="btn-action btn-action-primary" id="il-obs-guardar">Guardar observación</button>
+          </div>
+        </form>
+        <div class="table-wrap"><table class="data-table"><thead><tr><th>Fecha</th><th>Autor</th><th>Tipo</th><th>Observación</th></tr></thead><tbody id="il-obs-lista"></tbody></table></div>
+        <div id="il-notif-lista"></div>
       </section>
 
       <section class="section">

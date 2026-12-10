@@ -206,13 +206,17 @@ const escHtml = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&l
 function htmlFicha(p) {
   return `<div class="co-popup"><strong>Parcela oficial</strong><dl>${filasFicha(p).map(([a, b]) => `<dt>${escHtml(a)}</dt><dd>${escHtml(b)}</dd>`).join('')}</dl>
     <div class="co-dnit"><strong>Liquidación DNIT 2026</strong><p class="co-info">${consultaDnit(p) ? 'Buscando la cuenta…' : 'La parcela no tiene zona/manzana/lote ni padrón: no se puede vincular.'}</p></div>
+    <div class="co-mora"></div>
     ${refInforme(p) ? `<a class="co-informe" href="/municipal/informe-lote.html?ref=${encodeURIComponent(refInforme(p))}&dpto=${encodeURIComponent(p.dpto)}&dist=${encodeURIComponent(p.dist)}" target="_blank" rel="noopener">Informe municipal del lote</a>` : ''}
     <small>Fuente: catastro.gov.py (WFS público) y DNIT. Dato referencial.</small></div>`;
 }
 // Referencia que entiende el buscador para abrir el informe municipal del lote.
-function refInforme(p) {
+export function refInforme(p) {
   if (p.dpto && p.dist != null && p.zona != null && p.mz != null && p.lote != null) return `${p.dpto}-${p.dist}-${p.zona}-${p.mz}-${p.lote}`;
-  if (p.finca) return `finca ${p.finca} dist ${p.dist}`;
+  // Lote rural (sin zona/manzana/lote): la finca y el distrito no son únicos (una finca reúne muchos
+  // padrones), así que el informe debe llevar el padrón para no mostrar otra parcela.
+  if (p.finca) return `finca ${p.finca} dist ${p.dist}${p.padron ? ` padrón ${p.padron}` : ''}`;
+  if (p.padron) return `padrón ${p.padron}`;
   return null;
 }
 // Ficha con la cuenta DNIT, que se busca al abrir la ventana (no por cada parcela dibujada).
@@ -230,8 +234,37 @@ function vincularFicha(f, capa) {
         ? `<dl>${filas.map(([a, b]) => `<dt>${escHtml(a)}</dt><dd>${escHtml(b)}</dd>`).join('')}</dl>`
         : '<p class="co-info co-alerta">Sin cuenta en la liquidación: parcela sin liquidar o con datos distintos.</p>';
     } catch (err) { bloque = `<p class="co-info">${escHtml(err.message)}</p>`; }
-    capa.$fichaDnit = htmlFicha(f.properties).replace(/<div class="co-dnit">[\s\S]*?<\/div>/, `<div class="co-dnit"><strong>Liquidación DNIT 2026</strong>${bloque}</div>`);
-    capa.setPopupContent(capa.$fichaDnit);
+    // Estado de cuenta FICTICIO (js/morosidadUI.js): la DNIT no publica estado de pago, así que la
+    // mora se simula. El bloque trae su propio cartel de «dato ficticio»; si no hay sesión municipal
+    // o la parcela no está en la cartera, la ficha queda como estaba.
+    let mora = '';
+    try {
+      const m = await import('/js/morosidadUI.js?v=3');
+      const cuenta = await m.cuentaDeParcela(f.properties);
+      // En la ventana del mapa va el resumen; el historial completo y las categorías, en el informe.
+      if (cuenta) mora = m.bloqueCuenta(cuenta, { conHistorial: false });
+    } catch (_) { /* sin cartera ficticia o sin sesión: la ficha sigue sin el bloque */ }
+    capa.$fichaDnit = htmlFicha(f.properties).replace(/<div class="co-dnit">[\s\S]*?<\/div>/, `<div class="co-dnit"><strong>Liquidación DNIT 2026</strong>${bloque}</div>`)
+      .replace('<div class="co-mora"></div>', mora ? `<div class="co-mora">${mora}</div>` : '');
+    try {
+      const popup = typeof capa.getPopup === 'function' ? capa.getPopup() : null;
+      if (popup) {
+        popup._content = capa.$fichaDnit;
+        if (popup.isOpen && popup.isOpen() && popup._map) {
+          const el = typeof popup.getElement === 'function' ? popup.getElement() : null;
+          const dnitBox = el ? el.querySelector('.co-dnit') : null;
+          const moraBox = el ? el.querySelector('.co-mora') : null;
+          if (moraBox && mora) moraBox.innerHTML = mora;
+          if (dnitBox) {
+            dnitBox.innerHTML = `<strong>Liquidación DNIT 2026</strong>${bloque}`;
+          } else {
+            capa.setPopupContent(capa.$fichaDnit);
+          }
+        }
+      } else if (typeof capa.setPopupContent === 'function') {
+        capa.setPopupContent(capa.$fichaDnit);
+      }
+    } catch (_) {}
   });
 }
 
@@ -369,36 +402,9 @@ function montar(map) {
     if (activa) { capa.addTo(map); cargarVista(); } else { capa.remove(); programarRotulos(); }
   });
 
-  // ── Buscador sobre el mapa
-  const caja = document.createElement('form');
-  caja.className = 'co-buscador';
-  caja.setAttribute('role', 'search');
-  caja.innerHTML = `
-    <label for="co-q" class="co-oculto">Buscar dirección, lugar o parcela</label>
-    <input id="co-q" type="search" autocomplete="off" placeholder="Dirección, lugar, finca o Cta. Cte." aria-describedby="co-ayuda">
-    <button type="submit" aria-label="Buscar"><i class="fas fa-magnifying-glass" aria-hidden="true"></i></button>
-    <button type="button" class="co-cerrar" aria-label="Ocultar la barra de búsqueda" title="Ocultar la barra de búsqueda">✕</button>
-    <div id="co-res" class="co-resultados" hidden></div>
-    <span id="co-ayuda" class="co-oculto">Ejemplos: Yegros Piribebuy, finca 15783, A|5|#|14|885|20|#|#, D-12-19-58-5</span>`;
-  (document.getElementById('map')?.parentElement || document.body).appendChild(caja);
-  const input = caja.querySelector('#co-q'), lista = caja.querySelector('#co-res');
-
-  // Mostrar u ocultar la barra: ✕ la cierra; el botón con lupa la vuelve a abrir. Se recuerda en este navegador.
-  const abrir = document.createElement('button');
-  abrir.type = 'button'; abrir.className = 'co-abrir'; abrir.title = 'Mostrar la barra de búsqueda'; abrir.setAttribute('aria-label', 'Mostrar la barra de búsqueda');
-  abrir.innerHTML = '<i class="fas fa-magnifying-glass" aria-hidden="true"></i>';
-  caja.parentElement.appendChild(abrir);
-  const verBarra = on => {
-    caja.hidden = !on; abrir.hidden = on;
-    try { localStorage.setItem('snc_buscador_oculto', on ? '0' : '1'); } catch { /* sin almacenamiento */ }
-    if (on) input.focus();
-  };
-  caja.querySelector('.co-cerrar').addEventListener('click', () => { lista.hidden = true; verBarra(false); });
-  abrir.addEventListener('click', () => verBarra(true));
-  let oculto = false; try { oculto = localStorage.getItem('snc_buscador_oculto') === '1'; } catch { /* sin almacenamiento */ }
-  caja.hidden = oculto; abrir.hidden = !oculto;
-
-  const mostrar = (html) => { lista.innerHTML = html; lista.hidden = !html; };
+  // ── Búsqueda catastral/geocodificación: expuesta para el buscador único del panel lateral
+  // (ya no se monta una caja flotante propia sobre el mapa; quedaba superpuesta a la cabecera
+  // y duplicaba al buscador inteligente del sidebar — ver docs/TURNOS_IA.md).
   const irA = (lat, lng, bbox) => {
     if (bbox && bbox.every(Number.isFinite)) map.fitBounds([[bbox[1], bbox[0]], [bbox[3], bbox[2]]], { maxZoom: 18 });
     else map.setView([lat, lng], 18);
@@ -406,10 +412,11 @@ function montar(map) {
     marcador = L.marker([lat, lng]).addTo(map);
   };
 
-  caja.addEventListener('submit', async (ev) => {
-    ev.preventDefault();
-    const q = input.value.trim();
-    if (q.length < 3) return;
+  /** Busca por referencia catastral o dirección y renderiza los resultados en `contenedor`. */
+  async function buscarTexto(q, contenedor) {
+    q = String(q || '').trim();
+    if (!contenedor || q.length < 3) return;
+    const mostrar = (html) => { contenedor.innerHTML = html; contenedor.hidden = !html; };
     mostrar('<p class="co-info">Buscando…</p>');
     try {
       if (esConsultaCatastral(q)) {
@@ -422,7 +429,7 @@ function montar(map) {
         mostrar((fc.features.length > 1 ? `<p class="co-info">${fc.features.length} parcelas con esa referencia en distintos distritos: elija una.</p>` : '') + fc.features.slice(0, 8).map((f, i) =>
           `<button type="button" data-i="${i}">${resumenParcela(f.properties).replace(/</g, '&lt;')}</button>`).join('') +
           '<p class="co-fuente">Catastro nacional (catastro.gov.py)</p>');
-        lista.querySelectorAll('button[data-i]').forEach(b => b.addEventListener('click', () => {
+        contenedor.querySelectorAll('button[data-i]').forEach(b => b.addEventListener('click', () => {
           const f = fc.features[Number(b.dataset.i)];
           seleccion.clearLayers().addData(f); programarRotulos();
           map.fitBounds(seleccion.getBounds(), { maxZoom: 19 });
@@ -434,16 +441,14 @@ function montar(map) {
         if (!r.resultados.length) return mostrar('<p class="co-info">Sin resultados para esa dirección.</p>');
         mostrar(r.resultados.map((x, i) => `<button type="button" data-i="${i}">${x.nombre.replace(/</g, '&lt;')}</button>`).join('') +
           `<p class="co-fuente">${r.atribucion}</p>`);
-        lista.querySelectorAll('button[data-i]').forEach(b => b.addEventListener('click', () => {
+        contenedor.querySelectorAll('button[data-i]').forEach(b => b.addEventListener('click', () => {
           const x = r.resultados[Number(b.dataset.i)];
           irA(x.lat, x.lng, x.tipo === 'house' ? null : x.bbox);
-          input.value = x.nombre.split(',').slice(0, 2).join(',');
           mostrar('');
         }));
       }
     } catch (e) { mostrar(`<p class="co-info">${String(e.message).replace(/</g, '&lt;')}</p>`); }
-  });
-  document.addEventListener('click', (e) => { if (!caja.contains(e.target)) mostrar(''); });
+  }
 
   window.CatastroOficial = {
     async parcelaEnPunto(lat, lng, { resaltar = true } = {}) {
@@ -452,7 +457,9 @@ function montar(map) {
       if (resaltar) { seleccion.clearLayers(); if (f) seleccion.addData(f); programarRotulos(); }
       return f;
     },
-    resumenParcela
+    resumenParcela,
+    esConsultaCatastral,
+    buscarTexto
   };
 }
 

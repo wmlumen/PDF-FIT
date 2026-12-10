@@ -113,7 +113,19 @@ function montarLienzo(map) {
     });
     menu.appendChild(b);
   }
-  try { if (localStorage.getItem('snc_basemap_' + (location.pathname.split('/').filter(Boolean).pop() || 'index.html')) === 'lienzo') setTimeout(activar, 600); } catch { /* sin almacenamiento */ }
+  // Si la última elección fue el lienzo, se restaura (es la preferencia del
+  // usuario), pero con un aviso visible para que no parezca un fallo.
+  try {
+    const pageKey = 'snc_basemap_' + (location.pathname.split('/').filter(Boolean).pop() || 'index.html');
+    if (localStorage.getItem(pageKey) === 'lienzo') {
+      setTimeout(() => {
+        activar();
+        if (typeof window.showToast === 'function') {
+          window.showToast('Mapa base: "Mi lienzo" (fondo en blanco). Elegí otro mapa base si querés ver el fondo.', 'info');
+        }
+      }, 600);
+    }
+  } catch { /* sin almacenamiento */ }
   return { activar, desactivar, activo: () => activo };
 }
 
@@ -168,6 +180,29 @@ async function montar() {
     return capas.cascos;
   };
 
+  // ── Asentamientos humanos (OpenStreetMap): landuse=residential/comercial/industrial pintado oscuro,
+  // igual idea que una capa de mancha urbana (Global Human Settlement Layer) pero con datos abiertos.
+  const ZOOM_ASENT = 12;
+  const capaAsent = L.featureGroup();
+  let asentActivo = false, pedidoAsent = 0;
+  const estiloAsent = { color: '#16a34a', weight: 2, dashArray: '2 6', fillOpacity: 0 };
+  const fichaAsent = (p) => `<strong>${p.name ? esc2(p.name) : 'Zona construida'}</strong><br>${p.landuse ? `landuse=${esc2(p.landuse)}` : ''}<br><small>© colaboradores de OpenStreetMap (ODbL)</small>`;
+  const esc2 = t => String(t ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  const cargarAsentamientos = async () => {
+    if (map.getZoom() < ZOOM_ASENT) { capaAsent.clearLayers(); avisar(`Acerque el mapa (zoom ${ZOOM_ASENT} o más) para ver los asentamientos humanos.`); return capaAsent; }
+    const b = map.getBounds(), n = ++pedidoAsent;
+    const q = new URLSearchParams({ minX: b.getWest().toFixed(4), minY: b.getSouth().toFixed(4), maxX: b.getEast().toFixed(4), maxY: b.getNorth().toFixed(4) });
+    let fc;
+    try { fc = await fetch(`/api/v3/asentamientos/vista?${q}`).then(r => r.json()); } catch { avisar('Sin conexión con el servicio de asentamientos.'); return capaAsent; }
+    if (n !== pedidoAsent) return capaAsent;   // llegó tarde
+    if (fc.error) { avisar(fc.error); return capaAsent; }
+    capaAsent.clearLayers();
+    L.geoJSON(fc, { style: () => estiloAsent, onEachFeature: (f, l) => l.bindPopup(fichaAsent(f.properties || {})) }).eachLayer(l => capaAsent.addLayer(l));
+    avisar(`${fc.count ?? 0} zonas construidas (OpenStreetMap) en esta vista.`);
+    return capaAsent;
+  };
+  map.on('moveend', () => { if (!asentActivo) return; clearTimeout(cargarAsentamientos._t); cargarAsentamientos._t = setTimeout(() => cargarAsentamientos().catch(e => avisar(e.message)), 150); });
+
   // ── Botón y panel Premium
   const boton = document.createElement('button');
   boton.type = 'button';
@@ -192,8 +227,11 @@ async function montar() {
     <label class="vp-op"><input type="checkbox" data-op="parcelario"> <span><b>Parcelario de todo el país</b> (imagen del SNC, con padrones)</span></label>
     <label class="vp-op"><input type="checkbox" data-op="limites"> <span><b>Límites</b> de departamentos y distritos</span></label>
     <label class="vp-op"><input type="checkbox" data-op="cascos"> <span><b>Cascos urbanos</b> aprobados (ley u ordenanza)</span></label>
+    <label class="vp-op"><input type="checkbox" data-op="asentamientos"> <span><b>Asentamientos humanos (OpenStreetMap)</b>: zonas construidas en línea de puntos verde <small>(acerque a zoom 12)</small></span></label>
     <label class="vp-op"><input type="checkbox" data-op="edificios"> <span><b>Edificios del mapa (OpenStreetMap)</b> vinculados a su parcela y comparados con la liquidación</span></label>
     <div class="vp-leyenda vp-ley-edif"><span class="vp-c no_declarada">No declarada</span><span class="vp-c menor_declarada">Liquida menos</span><span class="vp-c mayor_declarada">Liquida más</span><span class="vp-c coincide">Coincide</span><span class="vp-c pendiente">Asignar a mano</span><span class="vp-c sin_parcela">Sin parcela (fuera del catastro)</span><span class="vp-c otro">En parcela, sin diferencia calculada</span></div>
+    <label class="vp-op"><input type="checkbox" data-op="morosidad"> <span><b>Cuentas y mora (datos ficticios)</b>: estado de pago por parcela, con la escala de la ley 125/91</span></label>
+    <div class="vp-leyenda vp-ley-mora" hidden></div>
     <label class="vp-op"><input type="checkbox" data-op="dibujar"> <span><b>Dibujar construcción</b>: área, lados, m² de techo y área cubierta, m² a completar</span></label>
     <label class="vp-op"><input type="checkbox" data-op="gps"> <span><b>Mi ubicación</b> y parcelas del radio GPS por edificación</span></label>
     <div class="vp-leyenda"><span class="vp-e si">Con edificación</span><span class="vp-e no">Sin edificación</span><span class="vp-e nd">Sin dato</span></div>
@@ -230,6 +268,8 @@ async function montar() {
   const capaEdif = L.featureGroup();
   const cacheEdif = new Map();          // "D|12" → FeatureCollection completa del distrito
   let distritoEdif = null, edifActivo = false;
+  // Cartera de mora ficticia: se carga al encenderla y se vuelve a pedir cuando cambia la vista.
+  let mora = null, moraActiva = false;
   const dibujar = (f) => {
     const l = L.geoJSON(f, { style: () => estiloEdif(f.properties), renderer: lienzo });
     l.eachLayer(capa => {
@@ -276,6 +316,7 @@ async function montar() {
     return capaEdif;
   };
   map.on('moveend', () => { if (!edifActivo) return; clearTimeout(cargarEdificios._t); cargarEdificios._t = setTimeout(() => cargarEdificios().catch(e => avisar(e.message)), 150); });
+  map.on('moveend', () => { if (!moraActiva || !mora) return; clearTimeout(mora._t); mora._t = setTimeout(() => mora.cargar().catch(e => avisar(e.message)), 150); });
 
 
   // ── Dibujar una construcción: área, perímetro y largo de cada lado; techo frente a área cubierta; m² a completar.
@@ -430,7 +471,7 @@ async function montar() {
   });
 
   // Módulos del plan del cliente (si hay sesión de un cliente): se ocultan las herramientas no habilitadas.
-  const MOD_DE = { parcelas: 'parcelas_dnit', edificios: 'edificios', dibujar: 'relevamiento', gps: 'gps_campo', parcelario: 'visor_premium', limites: 'visor_premium', cascos: 'visor_premium', lienzo: 'visor_premium' };
+  const MOD_DE = { parcelas: 'parcelas_dnit', edificios: 'edificios', dibujar: 'relevamiento', gps: 'gps_campo', parcelario: 'visor_premium', limites: 'visor_premium', cascos: 'visor_premium', lienzo: 'visor_premium', asentamientos: 'visor_premium', morosidad: 'visor_premium' };
   const mods = window.SNCAcceso?.modulos;
   if (Array.isArray(mods)) {
     panel.querySelectorAll('input[data-op]').forEach(ch => { const m = MOD_DE[ch.dataset.op]; if (m && !mods.includes(m)) { ch.closest('.vp-op').hidden = true; ch.checked = false; } });
@@ -464,11 +505,45 @@ async function montar() {
       } else if (op === 'cascos') {
         const c = await cascos();
         on ? c.addTo(map) : c.remove();
+      } else if (op === 'morosidad') {
+        // Cartera de mora FICTICIA (js/morosidadUI.js): puntos por parcela, coloreados por banda.
+        moraActiva = on;
+        if (on) {
+          if (!mora) {
+            const m = await import('/js/morosidadUI.js?v=3');
+            mora = await m.capaMorosidad(map, { avisar });
+            const ley = panel.querySelector('.vp-ley-mora');
+            if (ley && mora.leyenda) { ley.innerHTML = mora.leyenda; ley.hidden = false; }
+          }
+          mora.capa.addTo(map);
+          await mora.cargar();
+        } else if (mora) {
+          mora.capa.clearLayers();
+          mora.capa.remove();
+          panel.querySelector('.vp-ley-mora')?.setAttribute('hidden', '');
+        }
+      } else if (op === 'asentamientos') {
+        asentActivo = on;
+        if (on) { capaAsent.addTo(map); await cargarAsentamientos(); } else { capaAsent.clearLayers(); capaAsent.remove(); }
       } else {
         on ? capas[op].addTo(map) : capas[op].remove();
       }
     } catch (e) { ch.checked = false; avisar(e.message); }
   }));
+
+  // Primera vez: deja activas las capas catastrales básicas (parcelas y límites)
+  // para que el mapa no abra sin información catastral. Las preferencias
+  // guardadas después tienen prioridad.
+  const CLAVE_PREVIAS = (() => { try { return !!localStorage.getItem(CLAVE); } catch { return false; } })();
+  if (!CLAVE_PREVIAS) {
+    for (const op of ['parcelario', 'limites']) {
+      const ch = panel.querySelector(`input[data-op="${op}"]`);
+      if (ch && !ch.closest('.vp-op')?.hidden && !ch.checked) {
+        ch.checked = true;
+        ch.dispatchEvent(new Event('change'));
+      }
+    }
+  }
 
   try {
     const previas = JSON.parse(localStorage.getItem(CLAVE) || '[]');
@@ -480,15 +555,15 @@ async function montar() {
   import('/js/layerManager.js').then(({ default: LM }) => {
     if (!LM?.registerLayer) return;
     const ESTILO = { parcelas: { color: '#f59e0b', fillColor: '#f59e0b' }, parcelario: { color: '#fb923c', fillColor: '#fb923c' }, limites: { color: '#111827', fillColor: 'transparent' },
-      cascos: { color: '#a855f7', fillColor: '#a855f7' }, edificios: { color: '#ef4444', fillColor: '#22c55e' }, lienzo: { color: '#e5e7eb', fillColor: '#ffffff' }, gps: { color: '#2563eb', fillColor: '#2563eb' }, dibujar: { color: '#0ea5e9', fillColor: '#0ea5e9' } };
-    const GEOM = { parcelas: 'Polygon', parcelario: 'Polygon', limites: 'LineString', cascos: 'Polygon', edificios: 'Polygon', lienzo: 'Polygon', gps: 'Point', dibujar: 'Polygon' };
+      cascos: { color: '#a855f7', fillColor: '#a855f7' }, edificios: { color: '#ef4444', fillColor: '#22c55e' }, lienzo: { color: '#e5e7eb', fillColor: '#ffffff' }, gps: { color: '#2563eb', fillColor: '#2563eb' }, dibujar: { color: '#0ea5e9', fillColor: '#0ea5e9' }, asentamientos: { color: '#16a34a', fillColor: 'transparent' } };
+    const GEOM = { parcelas: 'Polygon', parcelario: 'Polygon', limites: 'LineString', cascos: 'Polygon', edificios: 'Polygon', lienzo: 'Polygon', gps: 'Point', dibujar: 'Polygon', asentamientos: 'Polygon' };
     LM.registerGroup({ id: 'g_premium', title: 'Visor Premium (SNC · DNIT · OSM)' });
     const nodos = [...panel.querySelectorAll('input[data-op]')].filter(ch => !ch.closest('.vp-op')?.hidden);
     let sincronizando = false;
     for (const ch of nodos) {
       const op = ch.dataset.op, titulo = ch.closest('label')?.textContent.trim().replace(/\s+/g, ' ') || op;
       const n = LM.registerLayer({ id: 'vp-' + op, title: titulo, parentId: 'g_premium', visible: ch.checked, sourceType: 'servicio',
-        server: op === 'edificios' ? 'OpenStreetMap' : 'SNC', theme: 'Catastral', sourcePath: op === 'edificios' ? 'Edificios OSM vinculados a parcelas' : 'Servicio SNC / DNIT', style: ESTILO[op], geometryType: GEOM[op] });
+        server: (op === 'edificios' || op === 'asentamientos') ? 'OpenStreetMap' : 'SNC', theme: 'Catastral', sourcePath: op === 'edificios' ? 'Edificios OSM vinculados a parcelas' : op === 'asentamientos' ? 'Asentamientos humanos OSM (landuse)' : 'Servicio SNC / DNIT', style: ESTILO[op], geometryType: GEOM[op] });
       n.visible = ch.checked;
       ch.addEventListener('change', () => { if (sincronizando) return; sincronizando = true; LM.setVisible('vp-' + op, ch.checked); sincronizando = false; });
     }
